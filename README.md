@@ -42,12 +42,31 @@ exact prefix of its source log. So the plugin has two halves:
 | Host | `index.js` | reads session logs, computes lineage and layout, publishes JSON on `/plugins/dsh-fork-graph/lineage.json` (plus a rebuild route) |
 | Client | `client.js` | draws the published layout, handles navigation and actions — no analysis |
 
-The Host reuses a per-file parse cache on disk
-(`$DSH_HOME/storages/fork-graph-cache-<host>.json`), so a restart only parses what changed. The
+The Host streams each log **one zstd frame at a time** and reduces it to fixed-width arrays
+(event type id, time, seq, and a 64-bit fingerprint), so neither the payloads nor the decoded text
+are ever retained: a 47.9 MB log peaks at a few dozen MB instead of ~900 MB. A subagent log is
+rejected from its first frame, and a log that only grew is parsed from its last consumed byte.
+
+Parses are cached per session as small binary files under
+`$DSH_HOME/storages/fork-graph-cache-<host>.d/` (one file per log, read with zero-copy views). The
 `<host>` tag is the profile name when the host exports `DSH_PROFILE`, and otherwise the kind of host
 (`desktop` for the Electron app, `cli` for a plain Node process): `desktop` and `dsh web` can run at
 the same time without rewriting one file. See [docs/lifecycle.md](docs/lifecycle.md) for every
 refresh trigger and the full build pipeline.
+
+## Memory and cost
+
+Measured on a 1.2 GB store (362 logs: 138 conversations, 224 subagent logs), host heap limit 1024 MB:
+
+| | before | after |
+|---|---|---|
+| Cold build (no cache) | 97 s, a single 47 MB log peaked at ~900 MB RSS / 644 MB heap | 95 s, whole build peaks at **12 MB heap / 176 MB RSS** |
+| Restart with the cache | 0.4 s (small store only) | **0.7–2.0 s**, ~250 ms of it cache reads |
+| Rebuild while a conversation streams | full re-parse of the growing log every 30 s | only its new frames |
+| 47.9 MB log at a 512 MB heap cap | **JavaScript heap out of memory** | the same input fits in a **256 MB** cap, 8 MB retained |
+
+The cold build is still CPU-bound (≈1.2 GB of JSON to decode once); it runs 1.2 s after the window
+appears, never on the boot path.
 
 ## Install
 
@@ -80,6 +99,7 @@ $env:ELECTRON_RUN_AS_NODE='1'
 
 & $env:DSH_NODE_EXECUTABLE tools\check.mjs          # host routes + render smoke test + i18n parity
 & $env:DSH_NODE_EXECUTABLE tools\check-archive.mjs  # archive changes reach the warm rebuild
+& $env:DSH_NODE_EXECUTABLE tools\check-append.mjs   # appended frames are parsed, torn tails ignored
 & $env:DSH_NODE_EXECUTABLE tools\timing.mjs         # boot / first build / warm rebuild
 & $env:DSH_NODE_EXECUTABLE tools\bench.mjs 2000     # scaling with 2000 synthetic logs
 ```

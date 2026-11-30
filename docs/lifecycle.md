@@ -64,11 +64,13 @@
 ```
 1. archivedIds()      读 storages/workspace.json → 归档集合
 2. sessionFiles()     枚举 sessions/<ws>/<session>/*.jsonl.zstd（当前 67 个 / 85 MB）
-3. 逐文件（每 4 个 setImmediate 让出事件循环）
-     stat ─┬─ 命中内存缓存（同一进程再次刷新）→ 直接用
-           ├─ 命中磁盘缓存（mtime+size 一致）→ revive，不解析
-           └─ 未命中 → 解 zstd 多帧 → 逐行 JSON.parse → 丢弃 subagent/空会话
-                         → 取最后一个 session/title → 每个事件算指纹
+3. 逐文件（每 2 个解析让出事件循环）
+     stat ─┬─ 内存记录且 size/mtime 一致 → 直接用
+           ├─ 内存记录、只是变大了 → 从 bytesConsumed 处只解析新增帧
+           ├─ 该会话的二进制缓存（头部 JSON + 定宽数组，零拷贝视图）→ 没有就下一步
+           └─ 流式解析：逐 zstd 帧解码 → 首帧 header 判定 origin=subagent 立即放弃
+                         → 事件压成 [类型 id, 时间, seq, 64 位指纹] 定宽数组（不保留内容）
+                         → 取最后一个 session/title
 4. resolveLineage()   按 createdAt 排序；两两求公共前缀；回看 24 条找 session/end-seed
                       → forkDepth（分叉点在自己日志里的位置）与 source（复制自哪个会话）
 5. measureSessions()  内容事件前缀和 countBefore、countTotal、headTime、prefixEndTime
@@ -84,7 +86,9 @@
 8. 结构自检：每个非 root 行都必须有轨道接入、每个 fork 行必须有分支、fork 行不得指向
    可见集合之外的会话；发现问题会写进 payload 的 problems，客户端在面板底部提示
 9. JSON.stringify → 内存 latest ＋ 调试副本 lib/assets/lineage.json
-10. 磁盘缓存：有文件被重新解析且距上次写入 >5 min 才写（约 8 MB）
+10. 缓存：`$DSH_HOME/storages/fork-graph-cache-<host>.d/<hash>.bin`，每个会话一个文件
+    （头部 JSON + types/times/seqs/fpLow/fpHigh 原始数组）；有重解析且距上次写入 >5 min 才写，
+    写完清理已不存在的会话
 ```
 
 family 的 `size` 只在第 7 步排序与建索引时使用，不进入 payload。

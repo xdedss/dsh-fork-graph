@@ -9,11 +9,14 @@
  * Two layouts are published per family: `all` (every session) and `active`
  * (archived sessions removed). The panel switches between them.
  *
- * Startup cost is kept off the boot path: the first build runs shortly after the
- * window appears, yields between files, and reuses a per-file cache so a restart
- * only parses what changed.
+ * Memory shape: a log is decoded **one zstd frame at a time** and reduced to
+ * fixed-width arrays — event type id, time, seq and a 64-bit fingerprint — so
+ * neither the payloads nor the decoded text are ever retained. A subagent log is
+ * rejected from its first frame. Appends are parsed from the last consumed byte
+ * instead of re-reading the whole file.
  */
-import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -43,30 +46,11 @@ const COUNTED_EVENTS = new Set([
   'tool/result',
   'compaction/summary',
 ])
-const isCounted = (event) => COUNTED_EVENTS.has(event.type)
+const SEED_EVENT = 'session/end-seed'
+const HEADER_EVENT = 'session'
+const SUBAGENT_ORIGIN = 'subagent'
 
-// ---------------------------------------------------------------- reading logs
-
-/** DSH stores one zstd frame per append; decode them all (a torn tail is skipped). */
-function decodeLog(file) {
-  const buffer = readFileSync(file)
-  const starts = []
-  let at = buffer.indexOf(ZSTD_MAGIC, 0)
-  while (at !== -1) {
-    starts.push(at)
-    at = buffer.indexOf(ZSTD_MAGIC, at + 4)
-  }
-  const parts = []
-  for (let index = 0; index < starts.length; index += 1) {
-    const end = index + 1 < starts.length ? starts[index + 1] : buffer.length
-    try {
-      parts.push(zlib.zstdDecompressSync(buffer.subarray(starts[index], end)).toString('utf8'))
-    } catch {
-      // A partially written tail frame: keep everything before it.
-    }
-  }
-  return parts.join('')
-}
+// ---------------------------------------------------------------- identity
 
 /** Session ids the host archived, without the `session-` prefix. */
 function archivedIds() {
@@ -78,6 +62,106 @@ function archivedIds() {
     return new Set()
   }
 }
+
+/**
+ * 64-bit fingerprint of one event, hashed from its own line in the log. A fork
+ * copies lines verbatim, so equal text means equal fingerprint; keeping two
+ * 32-bit words instead of a string keeps an event at 8 bytes in memory.
+ */
+function fingerprintInto(text, out, index) {
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let at = 0; at < text.length; at += 1) {
+    const code = text.charCodeAt(at)
+    h1 = Math.imul(h1 ^ code, 0x01000193)
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b)
+  }
+  out.fpLow[index] = h1 >>> 0
+  out.fpHigh[index] = h2 >>> 0
+}
+
+/**
+ * Sessions that share any prefix necessarily share their first event, so this
+ * key is an exact pre-filter for every pairwise prefix comparison: pairs from
+ * different buckets can never match.
+ */
+function bucketKey(session) {
+  return session.count === 0 ? '' : session.fpLow[0] + ':' + session.fpHigh[0]
+}
+
+function commonPrefix(a, b) {
+  const limit = Math.min(a.count, b.count)
+  let length = 0
+  while (length < limit && a.fpLow[length] === b.fpLow[length] && a.fpHigh[length] === b.fpHigh[length]) length += 1
+  return length
+}
+
+/** Let the event loop breathe between expensive chunks. */
+const breathe = () => new Promise((resolve) => setImmediate(resolve))
+
+// ---------------------------------------------------------------- session records
+
+/**
+ * A session is a compact record: type names, then five parallel arrays. Nothing
+ * here holds an event payload, and the arrays grow geometrically so an append
+ * costs an amortized copy only.
+ */
+function createRecord() {
+  return {
+    names: [],
+    nameIds: new Map(),
+    types: new Uint16Array(0),
+    times: new Float64Array(0),
+    seqs: new Int32Array(0),
+    fpLow: new Uint32Array(0),
+    fpHigh: new Uint32Array(0),
+    capacity: 0,
+    count: 0,
+  }
+}
+
+function ensureCapacity(record, extra) {
+  if (record.count + extra <= record.capacity) return
+  let capacity = Math.max(64, record.capacity)
+  while (capacity < record.count + extra) capacity *= 2
+  const grow = (current, Ctor) => {
+    const next = new Ctor(capacity)
+    next.set(current.subarray(0, record.count))
+    return next
+  }
+  record.types = grow(record.types, Uint16Array)
+  record.times = grow(record.times, Float64Array)
+  record.seqs = grow(record.seqs, Int32Array)
+  record.fpLow = grow(record.fpLow, Uint32Array)
+  record.fpHigh = grow(record.fpHigh, Uint32Array)
+  record.capacity = capacity
+}
+
+function typeIdOf(record, name) {
+  let id = record.nameIds.get(name)
+  if (id === undefined) {
+    id = record.names.length
+    record.names.push(name)
+    record.nameIds.set(name, id)
+  }
+  return id
+}
+
+/** Append one event without keeping its payload. */
+function pushEvent(record, name, time, seq, line) {
+  ensureCapacity(record, 1)
+  const index = record.count
+  record.types[index] = typeIdOf(record, name)
+  record.times[index] = time
+  record.seqs[index] = seq
+  fingerprintInto(line, record, index)
+  record.count = index + 1
+}
+
+const nameAt = (record, index) => record.names[record.types[index]]
+const countedAt = (record, index) => COUNTED_EVENTS.has(record.names[record.types[index]])
+
+// ---------------------------------------------------------------- reading logs
 
 /** Directory walks are syscall-heavy on Windows, so a periodic refresh reuses the list. */
 const FILE_LIST_TTL_MS = 3000
@@ -117,94 +201,6 @@ function sessionFiles(fresh) {
   return files
 }
 
-// ---------------------------------------------------------------- identity
-
-/**
- * Event identity for prefix comparison. Forks copy events verbatim, so the raw
- * serialized text is a stable identity; a non-cryptographic hash over it is much
- * cheaper than canonicalising and SHA-1 hashing every event.
- */
-const fingerprintCache = new Map()
-
-function fingerprint(event) {
-  const text = JSON.stringify(event)
-  let cached = fingerprintCache.get(text)
-  if (cached !== undefined) return cached
-  let h1 = 0x811c9dc5
-  let h2 = 0x01000193
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index)
-    h1 = Math.imul(h1 ^ code, 0x01000193)
-    h2 = Math.imul(h2 ^ code, 0x85ebca6b)
-  }
-  cached = (h1 >>> 0).toString(16) + '-' + (h2 >>> 0).toString(16) + '-' + String(text.length)
-  fingerprintCache.set(text, cached)
-  return cached
-}
-
-function commonPrefix(a, b) {
-  const limit = Math.min(a.fingerprints.length, b.fingerprints.length)
-  let length = 0
-  while (length < limit && a.fingerprints[length] === b.fingerprints[length]) length += 1
-  return length
-}
-
-/** Let the event loop breathe between expensive chunks. */
-const breathe = () => new Promise((resolve) => setImmediate(resolve))
-
-// ---------------------------------------------------------------- loading
-
-/**
- * Parsed form of one session. `events` keeps only what the graph needs, so the
- * disk cache stays small: a paid projection instead of raw payloads.
- */
-function project(session, stamp) {
-  return {
-    mtimeMs: stamp.mtimeMs,
-    size: stamp.size,
-    id: session.id,
-    short: session.short,
-    cwd: session.cwd,
-    createdAt: session.createdAt,
-    title: session.title,
-    events: session.events.map((event) => [event.type, event.time, event.seq]),
-    fps: session.fingerprints,
-  }
-}
-
-function revive(record, archived) {
-  const id = String(record.id)
-  const archivedKey = id.replace(/^session-/, '')
-  return {
-    id,
-    short: record.short,
-    cwd: record.cwd,
-    createdAt: record.createdAt,
-    archivedKey,
-    archived: archived.has(archivedKey),
-    title: record.title,
-    events: record.events.map(([type, time, seq]) => ({ type, time, seq })),
-    fingerprints: record.fps,
-  }
-}
-
-/**
- * Archiving writes `workspace.json`, never the session log, so a cached session
- * keeps its old flag until this refresh. Recompute it on every read.
- */
-function markArchived(session, archived) {
-  session.archived = archived.has(session.archivedKey)
-  return session
-}
-
-/** In-process cache: file → parsed session plus the projection it came from. */
-const memoryCache = new Map()
-
-/** One cache entry: a parsed session (or a rejection) and the stamp it came from. */
-const cached = (stamp, session, projection) => ({ mtimeMs: stamp.mtimeMs, size: stamp.size, session, projection })
-const rejection = (stamp) => ({ mtimeMs: stamp.mtimeMs, size: stamp.size, rejected: true })
-const matches = (entry, stamp) => entry !== undefined && entry.mtimeMs === stamp.mtimeMs && entry.size === stamp.size
-
 function safeStat(file) {
   try {
     return statSync(file)
@@ -213,8 +209,167 @@ function safeStat(file) {
   }
 }
 
-/** Bump when the projection shape or the fingerprint changes. */
-const CACHE_VERSION = 1
+/** Read `[from, size)` of a file without touching the bytes before it. */
+function readTail(file, from, size) {
+  const length = size - from
+  if (length <= 0) return Buffer.alloc(0)
+  const fd = openSync(file, 'r')
+  try {
+    const buffer = Buffer.alloc(length)
+    let read = 0
+    while (read < length) {
+      const chunk = readSync(fd, buffer, read, length - read, from + read)
+      if (chunk <= 0) break
+      read += chunk
+    }
+    return read === length ? buffer : buffer.subarray(0, read)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** Offsets of every zstd frame magic inside a buffer. */
+function frameOffsets(buffer) {
+  const offsets = []
+  let at = buffer.indexOf(ZSTD_MAGIC, 0)
+  while (at !== -1) {
+    offsets.push(at)
+    at = buffer.indexOf(ZSTD_MAGIC, at + 4)
+  }
+  return offsets
+}
+
+/**
+ * Feed one log into `record`, starting at `from` bytes.
+ *
+ * Returns `{ rejected, consumed }`: `consumed` is the offset up to which frames
+ * were decoded, so a growing log can resume from there. A torn tail frame is not
+ * consumed and is retried on the next pass.
+ */
+function ingest(file, record, from, size, onHeader) {
+  const buffer = from === 0 ? readFileSync(file) : readTail(file, from, size)
+  const base = from
+  const offsets = frameOffsets(buffer)
+  if (offsets.length === 0) return { rejected: false, consumed: base + buffer.length }
+  // an append must start on a frame boundary; otherwise the prefix is unusable
+  if (base > 0 && offsets[0] !== 0) return { rejected: false, consumed: base, restart: true }
+  let consumed = base + offsets[0]
+  let pending = ''
+  let stopped = false
+
+  const handleLine = (line) => {
+    if (line.length === 0) return
+    if (line.trim() === '') return
+    let parsed
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (parsed === null || typeof parsed !== 'object') return
+    if (parsed.type === HEADER_EVENT) {
+      if (onHeader(parsed) === 'stop') stopped = true
+      return
+    }
+    if (typeof parsed.time !== 'number') return
+    const record_ = parsed
+    pushEvent(record, String(record_.type), record_.time, typeof record_.seq === 'number' ? record_.seq : 0, line)
+    if (record_.type === 'session/title' && typeof record_.data?.title === 'string' && record_.data.title !== '') {
+      record.title = record_.data.title
+    }
+  }
+
+  const handleText = (text) => {
+    const chunk = pending.length === 0 ? text : pending + text
+    const lines = chunk.split('\n')
+    pending = lines.pop() ?? ''
+    for (const line of lines) {
+      handleLine(line)
+      if (stopped) return true
+    }
+    return false
+  }
+
+  for (let index = 0; index < offsets.length; index += 1) {
+    const start = offsets[index]
+    const end = index + 1 < offsets.length ? offsets[index + 1] : buffer.length
+    let text
+    try {
+      text = zlib.zstdDecompressSync(buffer.subarray(start, end)).toString('utf8')
+    } catch {
+      // A partially written tail frame: stop here and retry it next pass.
+      break
+    }
+    if (handleText(text)) {
+      consumed = base + end
+      return { rejected: true, consumed }
+    }
+    consumed = base + end
+  }
+
+  // a log can end inside a record; the old whole-file reader parsed that tail too
+  if (!stopped && pending.trim().length > 0) handleLine(pending)
+  return { rejected: false, consumed }
+}
+
+/**
+ * Read one session log. `known` is the record already in memory (or on disk) for
+ * this file: when the file has only grown, only its new frames are decoded.
+ */
+function readSession(file, stamp, known) {
+  const appendable = known !== undefined
+    && known.rejected !== true
+    && known.size < stamp.size
+    && known.bytesConsumed <= stamp.size
+
+  const record = appendable ? known : createRecord()
+  if (!appendable) {
+    record.mtimeMs = stamp.mtimeMs
+    record.size = stamp.size
+    record.bytesConsumed = 0
+    record.id = undefined
+    record.cwd = ''
+    record.createdAt = undefined
+    record.title = undefined
+    record.origin = undefined
+  }
+
+  const header = (parsed) => {
+    const id = String(parsed.id ?? '')
+    if (record.id !== undefined && record.id !== id) {
+      // resuming after a rewrite: the header moved, so the prefix is stale
+      return 'stop'
+    }
+    record.id = id
+    record.cwd = parsed.cwd ?? ''
+    record.createdAt = typeof parsed.createdAt === 'number' ? parsed.createdAt : undefined
+    record.origin = parsed.origin
+    if (parsed.origin === SUBAGENT_ORIGIN) return 'stop'
+    return 'ok'
+  }
+
+  const started = ingest(file, record, appendable ? record.bytesConsumed : 0, stamp.size, header)
+  // the stored offset no longer starts a frame: parse the whole log again
+  if (started.restart === true) return readSession(file, stamp, undefined)
+  record.mtimeMs = stamp.mtimeMs
+  record.size = stamp.size
+  record.bytesConsumed = started.consumed
+
+  if (record.origin === SUBAGENT_ORIGIN) return { rejected: true, size: stamp.size, mtimeMs: stamp.mtimeMs, bytesConsumed: stamp.size }
+  if (record.id === undefined || record.count === 0) return { rejected: true, size: stamp.size, mtimeMs: stamp.mtimeMs, bytesConsumed: stamp.size }
+
+  const archivedKey = record.id.replace(/^session-/, '')
+  record.short = archivedKey.slice(0, 8)
+  record.archivedKey = archivedKey
+  record.createdAt = record.createdAt ?? record.times[0]
+  record.title = record.title ?? '(untitled)'
+  return record
+}
+
+// ---------------------------------------------------------------- cache
+
+/** Bump when the record shape or the fingerprint changes. */
+const CACHE_VERSION = 2
 /**
  * One cache per host: desktop and `dsh web` may run at the same time, and two
  * hosts rewriting one file would occasionally read a half-written cache. The
@@ -223,90 +378,155 @@ const CACHE_VERSION = 1
  */
 const HOST_TAG = (process.env.DSH_PROFILE
   || (process.versions.electron === undefined ? 'cli' : 'desktop')).replace(/[^a-z0-9._-]/gi, '')
-const CACHE_FILE = process.env.DSH_FORK_GRAPH_CACHE ?? join(HOME, 'storages', 'fork-graph-cache-' + HOST_TAG + '.json')
-/** Rewriting a multi-megabyte cache on every refresh would cost more than it saves. */
+/** A directory holding one binary file per session: no base64, no giant JSON parse. */
+const CACHE_ROOT = process.env.DSH_FORK_GRAPH_CACHE
+  ?? join(HOME, 'storages', 'fork-graph-cache-' + HOST_TAG + '.json')
+const CACHE_DIR = CACHE_ROOT.replace(/\.json$/i, '') + '.d'
+/** Rewriting the cache on every refresh would cost more than it saves. */
 const CACHE_WRITE_INTERVAL_MS = 5 * 60 * 1000
 let lastCacheWrite = 0
 let warnedWriteFailure = false
 
-function readDiskCache() {
+const cachePathFor = (file) => join(CACHE_DIR, createHash('sha1').update(file).digest('hex').slice(0, 16) + '.bin')
+
+/** Pad to an 8-byte boundary so every array view below it stays aligned. */
+const align8 = (length) => (length + 7) & ~7
+
+/** Serialize one session: a JSON header line, then the raw arrays (no base64). */
+function encodeCache(entry) {
+  const header = Buffer.from(JSON.stringify({
+    version: CACHE_VERSION,
+    file: entry.file,
+    rejected: entry.rejected === true,
+    mtimeMs: entry.mtimeMs,
+    size: entry.size,
+    bytesConsumed: entry.bytesConsumed,
+    id: entry.id,
+    short: entry.short,
+    cwd: entry.cwd,
+    createdAt: entry.createdAt,
+    title: entry.title,
+    names: entry.names,
+    count: entry.rejected === true ? 0 : entry.count,
+  }) + '\n', 'utf8')
+  if (entry.rejected === true) return header
+  const padding = Buffer.alloc(align8(header.length) - header.length, 0x20)
+  const parts = [header, padding]
+  for (const array of [entry.types, entry.times, entry.seqs, entry.fpLow, entry.fpHigh]) {
+    parts.push(Buffer.from(array.buffer, array.byteOffset, entry.count * array.BYTES_PER_ELEMENT))
+  }
+  return Buffer.concat(parts)
+}
+
+/** A view over the buffer when it is aligned, else a copy. */
+function viewOrCopy(buffer, offset, Ctor, count) {
+  const absolute = buffer.byteOffset + offset
+  const bytes = count * Ctor.BYTES_PER_ELEMENT
+  if (absolute % Ctor.BYTES_PER_ELEMENT === 0) return new Ctor(buffer.buffer, absolute, count)
+  const copy = new Uint8Array(bytes)
+  copy.set(new Uint8Array(buffer.buffer, absolute, bytes))
+  return new Ctor(copy.buffer, 0, count)
+}
+
+/** Decode one cache file, or nothing when it does not describe this log. */
+function decodeCache(buffer, file, stamp) {
+  const newline = buffer.indexOf(0x0a)
+  if (newline === -1) return undefined
+  let header
   try {
-    const parsed = JSON.parse(readFileSync(CACHE_FILE, 'utf8'))
-    if (parsed?.version !== CACHE_VERSION || parsed.files === null || typeof parsed.files !== 'object') return new Map()
-    return new Map(Object.entries(parsed.files))
+    header = JSON.parse(buffer.subarray(0, newline).toString('utf8'))
   } catch {
-    return new Map()
+    return undefined
+  }
+  if (header?.version !== CACHE_VERSION || header.file !== file) return undefined
+  // the entry may describe a prefix of a log that has grown since it was written
+  if (header.size > stamp.size) return undefined
+  if (header.bytesConsumed !== undefined && header.bytesConsumed > stamp.size) return undefined
+  if (header.size === stamp.size && header.mtimeMs !== stamp.mtimeMs) return undefined
+  if (header.rejected === true) return { rejected: true, mtimeMs: header.mtimeMs, size: header.size }
+
+  const count = Number(header.count)
+  if (!Number.isInteger(count) || count < 0) return undefined
+  const record = createRecord()
+  record.mtimeMs = stamp.mtimeMs
+  record.size = stamp.size
+  record.bytesConsumed = header.bytesConsumed ?? stamp.size
+  record.id = header.id
+  record.archivedKey = String(header.id ?? '').replace(/^session-/, '')
+  record.short = header.short ?? record.archivedKey.slice(0, 8)
+  record.cwd = header.cwd
+  record.createdAt = header.createdAt
+  record.title = header.title
+  record.names = Array.isArray(header.names) ? header.names : []
+  record.nameIds = new Map(record.names.map((name, index) => [name, index]))
+  record.capacity = count
+  record.count = count
+  let offset = align8(newline + 1)
+  record.types = viewOrCopy(buffer, offset, Uint16Array, count)
+  offset += count * 2
+  record.times = viewOrCopy(buffer, offset, Float64Array, count)
+  offset += count * 8
+  record.seqs = viewOrCopy(buffer, offset, Int32Array, count)
+  offset += count * 4
+  record.fpLow = viewOrCopy(buffer, offset, Uint32Array, count)
+  offset += count * 4
+  record.fpHigh = viewOrCopy(buffer, offset, Uint32Array, count)
+  offset += count * 4
+  if (buffer.length < offset) return undefined
+  return record
+}
+
+/** Read one session's cache entry; a missing or stale file is simply a miss. */
+function readCache(file, stamp) {
+  try {
+    return decodeCache(readFileSync(cachePathFor(file)), file, stamp)
+  } catch {
+    return undefined
   }
 }
 
-/**
- * The disk cache is only useful while the process has no parsed session for a
- * file, i.e. on the first build after a restart. Reading it on every rebuild
- * would cost a multi-megabyte JSON parse per refresh.
- */
-let diskCacheOnce
-function diskRecords() {
-  if (diskCacheOnce === undefined) diskCacheOnce = readDiskCache()
-  return diskCacheOnce
-}
-
-function writeDiskCache(records) {
+/** Write every entry, then drop cache files for sessions that no longer exist. */
+function writeCache(entries) {
+  const written = new Set()
   try {
-    mkdirSync(dirname(CACHE_FILE), { recursive: true })
-    writeFileSync(CACHE_FILE, JSON.stringify({ version: CACHE_VERSION, files: Object.fromEntries(records) }))
+    mkdirSync(CACHE_DIR, { recursive: true })
+    for (const [file, entry] of entries) {
+      const path = cachePathFor(file)
+      writeFileSync(path, encodeCache({ ...entry, file }))
+      written.add(path)
+    }
     warnedWriteFailure = false
   } catch (error) {
-    // A cache that cannot be written only costs time; warn once, not every build.
     if (!warnedWriteFailure) {
       warnedWriteFailure = true
       console.warn('[dsh-fork-graph] cache write failed:', error?.message ?? error)
     }
+    return
+  }
+  try {
+    for (const name of readdirSync(CACHE_DIR)) {
+      const path = join(CACHE_DIR, name)
+      if (!written.has(path)) unlinkSync(path)
+    }
+  } catch {
+    // pruning is best effort
   }
 }
 
-/** Parse one log file into a session, or nothing when it is not a conversation. */
-function parseLogFile(file, archived) {
-  let records
-  try {
-    records = decodeLog(file).split('\n').filter(Boolean).map((line) => {
-      try {
-        return JSON.parse(line)
-      } catch {
-        return undefined
-      }
-    }).filter(Boolean)
-  } catch {
-    return undefined
-  }
-  const header = records.find((record) => record.type === 'session')
-  if (header === undefined || header.origin === 'subagent') return undefined
-  const events = records.filter((record) => record !== header && record.type !== 'session')
-  if (events.length === 0) return undefined
-  const titles = events.filter((event) => event.type === 'session/title').map((event) => event.data?.title).filter(Boolean)
-  const id = String(header.id)
-  const archivedKey = id.replace(/^session-/, '')
-  return {
-    id,
-    short: archivedKey.slice(0, 8),
-    cwd: header.cwd ?? '',
-    createdAt: header.createdAt ?? events[0].time,
-    archivedKey,
-    archived: archived.has(archivedKey),
-    title: titles.at(-1) ?? '(untitled)',
-    events,
-    fingerprints: events.map(fingerprint),
-  }
-}
+// ---------------------------------------------------------------- loading
+
+/** In-process cache: file → compact session record (or a rejection). */
+const memoryCache = new Map()
+
+const rejectedEntry = (stamp) => ({ rejected: true, mtimeMs: stamp.mtimeMs, size: stamp.size })
 
 /** Read every non-subagent session, yielding only while there is parsing to spread. */
 async function loadSessions(fresh) {
   const archived = archivedIds()
   const files = sessionFiles(fresh)
-  const disk = diskRecords()
-  const records = new Map()
   const sessions = []
-  const stats = { warm: 0, cold: 0, parsed: 0 }
-  let dirty = disk.size !== files.length
+  const stats = { warm: 0, cold: 0, parsed: 0, skipped: 0, appended: 0, cacheMs: 0 }
+  let dirty = false
   let parsed = 0
 
   for (const file of files) {
@@ -314,66 +534,100 @@ async function loadSessions(fresh) {
     if (stamp === undefined) continue
 
     const warm = memoryCache.get(file)
-    if (matches(warm, stamp)) {
-      // a file that is not a conversation is remembered as such: re-parsing it
-      // on every rebuild would cost more than the graph itself
-      if (warm.rejected === true) continue
-      stats.warm += 1
-      sessions.push(markArchived(warm.session, archived))
-      records.set(file, warm.projection)
-      continue
-    }
-
-    const cold = disk.get(file)
-    if (matches(cold, stamp)) {
-      if (cold.rejected === true) {
-        memoryCache.set(file, rejection(stamp))
+    if (warm !== undefined) {
+      if (warm.size === stamp.size && warm.mtimeMs === stamp.mtimeMs) {
+        // a rejected log is not re-read until it changes
+        if (warm.rejected !== true) {
+          stats.warm += 1
+          sessions.push(warm)
+        }
         continue
       }
-      stats.cold += 1
-      const session = revive(cold, archived)
-      memoryCache.set(file, cached(stamp, session, cold))
-      records.set(file, cold)
-      sessions.push(session)
-      continue
+      if (warm.rejected !== true && warm.size < stamp.size && warm.bytesConsumed <= stamp.size) {
+        // appended to: decode only the new frames
+        if (parsed++ % 2 === 0) await breathe()
+        const record = readSession(file, stamp, warm)
+        dirty = true
+        if (record.rejected === true) {
+          stats.skipped += 1
+          memoryCache.set(file, rejectedEntry(stamp))
+          continue
+        }
+        stats.appended += 1
+        memoryCache.set(file, record)
+        sessions.push(record)
+        continue
+      }
+    }
+
+    if (warm === undefined) {
+      const decodeStarted = performance.now()
+      const cold = readCache(file, stamp)
+      stats.cacheMs += Math.round(performance.now() - decodeStarted)
+      if (cold !== undefined) {
+        if (cold.rejected === true) {
+          if (cold.size === stamp.size) {
+            memoryCache.set(file, rejectedEntry(stamp))
+            continue
+          }
+        } else if (cold.size === stamp.size) {
+          stats.cold += 1
+          memoryCache.set(file, cold)
+          sessions.push(cold)
+          continue
+        } else if (cold.size < stamp.size) {
+          // the log grew since the cache was written: decode only the new frames
+          if (parsed++ % 2 === 0) await breathe()
+          const record = readSession(file, stamp, cold)
+          dirty = true
+          if (record.rejected === true) {
+            stats.skipped += 1
+            memoryCache.set(file, rejectedEntry(stamp))
+            continue
+          }
+          stats.appended += 1
+          memoryCache.set(file, record)
+          sessions.push(record)
+          continue
+        }
+      }
     }
 
     // only a parse is expensive enough to be worth yielding for
     if (parsed++ % 2 === 0) await breathe()
-    stats.parsed += 1
-    const session = parseLogFile(file, archived)
-    if (session === undefined) {
-      memoryCache.set(file, rejection(stamp))
-      records.set(file, rejection(stamp))
-      dirty = true
+    const record = readSession(file, stamp, undefined)
+    dirty = true
+    if (record.rejected === true) {
+      stats.skipped += 1
+      memoryCache.set(file, rejectedEntry(stamp))
       continue
     }
-    const projection = project(session, stamp)
-    memoryCache.set(file, cached(stamp, session, projection))
-    records.set(file, projection)
-    sessions.push(session)
-    dirty = true
+    stats.parsed += 1
+    memoryCache.set(file, record)
+    sessions.push(record)
   }
 
+  // Writing is only worth it when the cache is about to go stale; the entries are
+  // the live records, so this allocates nothing until then.
   if (dirty && Date.now() - lastCacheWrite > CACHE_WRITE_INTERVAL_MS) {
-    writeDiskCache(records)
-    diskCacheOnce = records
+    const snapshot = new Map()
+    for (const file of files) {
+      const entry = memoryCache.get(file)
+      if (entry !== undefined) snapshot.set(file, entry)
+    }
+    writeCache(snapshot)
     lastCacheWrite = Date.now()
   }
+  for (const session of sessions) session.archived = archived.has(session.archivedKey)
   return { sessions, stats }
 }
 
 // ---------------------------------------------------------------- lineage
 
-/**
- * Sessions that share any prefix necessarily share their first event, so this
- * key is an exact pre-filter for every pairwise prefix comparison: pairs from
- * different buckets can never match.
- */
 function bucketSessions(sessions) {
   const buckets = new Map()
   for (const session of sessions) {
-    const key = session.fingerprints[0] ?? ''
+    const key = bucketKey(session)
     let bucket = buckets.get(key)
     if (bucket === undefined) {
       bucket = []
@@ -394,7 +648,7 @@ function resolveLineage(sessions) {
   for (const session of byAge) {
     let shared = 0
     let source
-    for (const candidate of buckets.get(session.fingerprints[0] ?? '')) {
+    for (const candidate of buckets.get(bucketKey(session))) {
       if (candidate.createdAt > session.createdAt) break
       if (candidate === session) continue
       const length = commonPrefix(session, candidate)
@@ -407,7 +661,7 @@ function resolveLineage(sessions) {
     }
     let marker = -1
     for (let index = shared; index >= Math.max(0, shared - 24); index -= 1) {
-      if (session.events[index]?.type === 'session/end-seed') {
+      if (nameAt(session, index) === SEED_EVENT) {
         marker = index
         break
       }
@@ -416,7 +670,7 @@ function resolveLineage(sessions) {
     session.source = marker === -1 ? undefined : source
     // the marker must sit inside the source's own log, or the point it implies
     // cannot be reached in that session (a stale artefact of a recomputed subset)
-    if (session.source !== undefined && marker > session.source.events.length) {
+    if (session.source !== undefined && marker > session.source.count) {
       session.forkDepth = -1
       session.source = undefined
     }
@@ -425,15 +679,14 @@ function resolveLineage(sessions) {
 
 /** Content counters and the head timestamp; independent of lineage. */
 function measureCounts(session) {
-  const countBefore = new Int32Array(session.events.length + 1)
+  const countBefore = new Int32Array(session.count + 1)
   let counted = 0
   let lastCountedTime
 
-  for (let index = 0; index < session.events.length; index += 1) {
-    const event = session.events[index]
-    if (isCounted(event)) {
+  for (let index = 0; index < session.count; index += 1) {
+    if (countedAt(session, index)) {
       counted += 1
-      lastCountedTime = event.time
+      lastCountedTime = session.times[index]
     }
     countBefore[index + 1] = counted
   }
@@ -447,8 +700,8 @@ function measureCounts(session) {
 function measureForkPoint(session) {
   session.prefixEndTime = undefined
   for (let index = session.forkDepth - 1; index >= 0; index -= 1) {
-    if (isCounted(session.events[index])) {
-      session.prefixEndTime = session.events[index].time
+    if (countedAt(session, index)) {
+      session.prefixEndTime = session.times[index]
       break
     }
   }
@@ -495,12 +748,12 @@ function groupFamilies(sessions) {
  * boundary that reproduces its first `count` conversation events.
  */
 function contentBoundarySeq(session, count) {
-  if (count <= 0) return session.events[0]?.seq
+  if (count <= 0) return session.count > 0 ? session.seqs[0] : undefined
   let seen = 0
-  for (const event of session.events) {
-    if (!isCounted(event)) continue
+  for (let index = 0; index < session.count; index += 1) {
+    if (!countedAt(session, index)) continue
     seen += 1
-    if (seen === count) return event.seq
+    if (seen === count) return session.seqs[index]
   }
   return undefined
 }
@@ -703,7 +956,7 @@ function layOutFamily(members) {
   const points = findForkPoints(members)
   const { rows, headRowOf } = buildRows(points, members)
 
-  const earliest = members.reduce((time, session) => Math.min(time, session.events[0]?.time ?? session.createdAt), Infinity)
+  const earliest = members.reduce((time, session) => Math.min(time, session.count > 0 ? session.times[0] : session.createdAt), Infinity)
   const root = { kind: 'root', time: earliest, index: rows.length }
   rows.push(root)
 
@@ -815,11 +1068,12 @@ async function build(fresh, trigger) {
   })
 
   const laidOut = performance.now()
+  const memory = process.memoryUsage()
   const stats = {
     at: new Date().toISOString(),
     trigger: trigger ?? 'unknown',
     host: HOST_TAG,
-    cache: basename(CACHE_FILE),
+    cache: basename(CACHE_DIR),
     sessions: sessions.length,
     families: families.length,
     drawn: families.length,
@@ -827,12 +1081,17 @@ async function build(fresh, trigger) {
     warm: load.warm,
     cold: load.cold,
     parsed: load.parsed,
+    appended: load.appended,
+    skipped: load.skipped,
+    cacheMs: load.cacheMs,
     loadMs: Math.round(loaded - started),
     lineageMs: Math.round(lineage - loaded),
     measureMs: Math.round(measured - lineage),
     groupMs: Math.round(grouped - measured),
     layoutMs: Math.round(laidOut - grouped),
     totalMs: Math.round(laidOut - started),
+    heapMB: Math.round(memory.heapUsed / 1048576),
+    rssMB: Math.round(memory.rss / 1048576),
   }
   recordStats(stats)
   if (DEBUG) {
