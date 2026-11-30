@@ -37,7 +37,7 @@ DeepSeek Harness 会话的 git 风格分叉图，内联在会话标题栏。
 
 Host **逐 zstd 帧流式解码**，把每个事件压成定宽数组（类型 id、时间、seq、64 位指纹），既不保留事件内容也不保留解码文本：47.9 MB 的日志峰值只有几十 MB（原先 ~900 MB）。subagent 日志只读第一帧就判定跳过；只是追加过的日志从上次读到的字节继续解析。
 
-解析结果按会话缓存为 `$DSH_HOME/storages/fork-graph-cache-<host>.d/` 下的小二进制文件（每个日志一个，读取时零拷贝）。`<host>` 在有 `DSH_PROFILE` 时就是 profile 名，否则是宿主类型（Electron 桌面应用为 `desktop`，纯 Node 进程为 `cli`）——这样 `desktop` 与 `dsh web` 同时运行也不会互相改写同一个文件。刷新时机与一次构建的完整步骤见 [docs/lifecycle.md](docs/lifecycle.md)。
+解析结果按会话缓存为 `$DSH_HOME/storages/fork-graph-cache-<host>-v2.d/` 下的小二进制文件（每个日志一个，读取时零拷贝）。`<host>` 在有 `DSH_PROFILE` 时就是 profile 名，否则是宿主类型（Electron 桌面应用为 `desktop`，纯 Node 进程为 `cli`）——这样 `desktop` 与 `dsh web` 同时运行也不会互相改写同一个文件。刷新时机与一次构建的完整步骤见 [docs/lifecycle.md](docs/lifecycle.md)。
 
 ## 内存与耗时
 
@@ -48,9 +48,11 @@ Host **逐 zstd 帧流式解码**，把每个事件压成定宽数组（类型 i
 | 冷构建（无缓存） | 97 s，单个 47 MB 日志峰值 ~900 MB RSS / 644 MB 堆 | 95 s，整次构建峰值 **12 MB 堆 / 176 MB RSS** |
 | 带缓存重启 | 0.4 s（仅限小库） | **0.7–2.0 s**，其中缓存读取约 250 ms |
 | 对话持续写入时的重建 | 每 30 s 全量重解析该日志 | 只解析新增的帧 |
+| 重启时事件循环卡顿 | 每个文件数秒、无上限 | 后台 2.3 s 工作，其中一次约 1.1 s |
+| 冷解析时事件循环卡顿 | 单文件最长 9 s | 每次让出前最多工作 40 ms |
 | 47.9 MB 日志、512 MB 堆上限 | **JavaScript heap out of memory** | 同样输入在 **256 MB** 上限内完成，常驻 8 MB |
 
-冷构建仍是 CPU 密集的（要一次性解码约 1.2 GB JSON）；它在窗口出现 1.2 秒后才开始，永远不占启动路径。
+冷构建仍是 CPU 密集的（要一次性解码约 1.2 GB 文本），因此**不会在启动时开始**：没有缓存时，图在你第一次打开面板时才构建。有缓存时，窗口出现 1.2 秒后在后台重建。
 
 ## 安装
 

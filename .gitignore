@@ -5,6 +5,7 @@ pnpm-lock.yaml
 # runtime artifacts written by the Host half — they contain session ids and titles
 lib/assets/*.json
 lib/assets/*.d/
+lib/assets/*-v*.d/
 lib/assets/*.log
 dev-cache.json
 

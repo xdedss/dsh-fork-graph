@@ -86,7 +86,7 @@
 8. 结构自检：每个非 root 行都必须有轨道接入、每个 fork 行必须有分支、fork 行不得指向
    可见集合之外的会话；发现问题会写进 payload 的 problems，客户端在面板底部提示
 9. JSON.stringify → 内存 latest ＋ 调试副本 lib/assets/lineage.json
-10. 缓存：`$DSH_HOME/storages/fork-graph-cache-<host>.d/<hash>.bin`，每个会话一个文件
+10. 缓存：`$DSH_HOME/storages/fork-graph-cache-<host>-v2.d/<hash>.bin`，每个会话一个文件
     （头部 JSON + types/times/seqs/fpLow/fpHigh 原始数组）；有重解析且距上次写入 >5 min 才写，
     写完清理已不存在的会话
 ```

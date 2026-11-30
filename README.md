@@ -48,7 +48,7 @@ are ever retained: a 47.9 MB log peaks at a few dozen MB instead of ~900 MB. A s
 rejected from its first frame, and a log that only grew is parsed from its last consumed byte.
 
 Parses are cached per session as small binary files under
-`$DSH_HOME/storages/fork-graph-cache-<host>.d/` (one file per log, read with zero-copy views). The
+`$DSH_HOME/storages/fork-graph-cache-<host>-v2.d/` (one file per log, read with zero-copy views). The
 `<host>` tag is the profile name when the host exports `DSH_PROFILE`, and otherwise the kind of host
 (`desktop` for the Electron app, `cli` for a plain Node process): `desktop` and `dsh web` can run at
 the same time without rewriting one file. See [docs/lifecycle.md](docs/lifecycle.md) for every
@@ -63,10 +63,13 @@ Measured on a 1.2 GB store (362 logs: 138 conversations, 224 subagent logs), hos
 | Cold build (no cache) | 97 s, a single 47 MB log peaked at ~900 MB RSS / 644 MB heap | 95 s, whole build peaks at **12 MB heap / 176 MB RSS** |
 | Restart with the cache | 0.4 s (small store only) | **0.7–2.0 s**, ~250 ms of it cache reads |
 | Rebuild while a conversation streams | full re-parse of the growing log every 30 s | only its new frames |
+| Event-loop stalls, restart | seconds per file, unbounded | 2.3 s of work with one ~1.1 s chunk |
+| Event-loop stalls, cold parse | up to 9 s per file | 40 ms budget per yield |
 | 47.9 MB log at a 512 MB heap cap | **JavaScript heap out of memory** | the same input fits in a **256 MB** cap, 8 MB retained |
 
-The cold build is still CPU-bound (≈1.2 GB of JSON to decode once); it runs 1.2 s after the window
-appears, never on the boot path.
+The cold build is still CPU-bound (≈1.2 GB of text to decode once), so it is **never started at
+startup**: with no cache the graph is built when the panel is first opened. A warm cache is rebuilt
+in the background 1.2 s after the window appears.
 
 ## Install
 

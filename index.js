@@ -167,7 +167,7 @@ const countedAt = (record, index) => COUNTED_EVENTS.has(record.names[record.type
 const FILE_LIST_TTL_MS = 3000
 let fileList = { at: 0, files: [] }
 
-function sessionFiles(fresh) {
+async function sessionFiles(fresh) {
   if (fresh !== true && Date.now() - fileList.at < FILE_LIST_TTL_MS) return fileList.files
   const files = []
   let workspaces
@@ -228,6 +228,53 @@ function readTail(file, from, size) {
   }
 }
 
+const TYPE_PREFIX = '{"type":"'
+const SEQ_MARK = ',"seq":'
+const TIME_MARK = ',"time":'
+
+/**
+ * Read `type`, `seq` and `time` from the first bytes of a record.
+ *
+ * Every event is written as `{"type":"…","seq":N,"time":N,…}`, and the payload
+ * after that prefix is the bulk of the file (a 5 KB line on average). Parsing it
+ * only to throw it away was most of the cold build's time and garbage; the three
+ * fields the graph needs are in the first ~64 bytes. Anything unexpected falls
+ * back to `JSON.parse`, so the result is unchanged.
+ */
+function quickEvent(line) {
+  if (line.startsWith(TYPE_PREFIX) === false) return undefined
+  let cursor = TYPE_PREFIX.length
+  const quote = line.indexOf('"', cursor)
+  if (quote === -1 || quote - cursor > 64) return undefined
+  const type = line.substring(cursor, quote)
+  if (type.indexOf('\\') !== -1) return undefined
+  if (line.startsWith(SEQ_MARK, quote + 1) === false) return undefined
+  cursor = quote + 1 + SEQ_MARK.length
+  let value = 0
+  let digits = 0
+  while (cursor < line.length) {
+    const code = line.charCodeAt(cursor)
+    if (code < 48 || code > 57) break
+    value = value * 10 + (code - 48)
+    cursor += 1
+    digits += 1
+  }
+  if (digits === 0) return undefined
+  const seq = value
+  if (line.startsWith(TIME_MARK, cursor) === false) return undefined
+  cursor += TIME_MARK.length
+  value = 0
+  digits = 0
+  while (cursor < line.length) {
+    const code = line.charCodeAt(cursor)
+    if (code < 48 || code > 57) break
+    value = value * 10 + (code - 48)
+    cursor += 1
+    digits += 1
+  }
+  if (digits === 0) return undefined
+  return { type, seq, time: value }
+}
 /** Offsets of every zstd frame magic inside a buffer. */
 function frameOffsets(buffer) {
   const offsets = []
@@ -239,6 +286,7 @@ function frameOffsets(buffer) {
   return offsets
 }
 
+
 /**
  * Feed one log into `record`, starting at `from` bytes.
  *
@@ -246,7 +294,7 @@ function frameOffsets(buffer) {
  * were decoded, so a growing log can resume from there. A torn tail frame is not
  * consumed and is retried on the next pass.
  */
-function ingest(file, record, from, size, onHeader) {
+async function ingest(file, record, from, size, onHeader) {
   const buffer = from === 0 ? readFileSync(file) : readTail(file, from, size)
   const base = from
   const offsets = frameOffsets(buffer)
@@ -259,6 +307,11 @@ function ingest(file, record, from, size, onHeader) {
 
   const handleLine = (line) => {
     if (line.length === 0) return
+    const quick = quickEvent(line)
+    if (quick !== undefined && quick.type !== 'session/title') {
+      pushEvent(record, quick.type, quick.time, quick.seq, line)
+      return
+    }
     if (line.trim() === '') return
     let parsed
     try {
@@ -290,7 +343,19 @@ function ingest(file, record, from, size, onHeader) {
     return false
   }
 
+  const finish = () => {
+    // a log can end inside a record; the old whole-file reader parsed that tail too
+    if (!stopped && pending.trim().length > 0) handleLine(pending)
+    return { rejected: false, consumed }
+  }
+
+  let frameStarted = performance.now()
   for (let index = 0; index < offsets.length; index += 1) {
+    // one frame is cheap, but a big log has thousands: hand the loop back often
+    if (index % 24 === 0 && performance.now() - frameStarted > 40) {
+      await breathe()
+      frameStarted = performance.now()
+    }
     const start = offsets[index]
     const end = index + 1 < offsets.length ? offsets[index + 1] : buffer.length
     let text
@@ -307,16 +372,14 @@ function ingest(file, record, from, size, onHeader) {
     consumed = base + end
   }
 
-  // a log can end inside a record; the old whole-file reader parsed that tail too
-  if (!stopped && pending.trim().length > 0) handleLine(pending)
-  return { rejected: false, consumed }
+  return finish()
 }
 
 /**
  * Read one session log. `known` is the record already in memory (or on disk) for
  * this file: when the file has only grown, only its new frames are decoded.
  */
-function readSession(file, stamp, known) {
+async function readSession(file, stamp, known) {
   const appendable = known !== undefined
     && known.rejected !== true
     && known.size < stamp.size
@@ -348,9 +411,9 @@ function readSession(file, stamp, known) {
     return 'ok'
   }
 
-  const started = ingest(file, record, appendable ? record.bytesConsumed : 0, stamp.size, header)
+  const started = await ingest(file, record, appendable ? record.bytesConsumed : 0, stamp.size, header)
   // the stored offset no longer starts a frame: parse the whole log again
-  if (started.restart === true) return readSession(file, stamp, undefined)
+  if (started.restart === true) return await readSession(file, stamp, undefined)
   record.mtimeMs = stamp.mtimeMs
   record.size = stamp.size
   record.bytesConsumed = started.consumed
@@ -381,7 +444,8 @@ const HOST_TAG = (process.env.DSH_PROFILE
 /** A directory holding one binary file per session: no base64, no giant JSON parse. */
 const CACHE_ROOT = process.env.DSH_FORK_GRAPH_CACHE
   ?? join(HOME, 'storages', 'fork-graph-cache-' + HOST_TAG + '.json')
-const CACHE_DIR = CACHE_ROOT.replace(/\.json$/i, '') + '.d'
+// the version is part of the directory name, so an upgrade never reuses stale entries
+const CACHE_DIR = CACHE_ROOT.replace(/\.json$/i, '') + '-v' + CACHE_VERSION + '.d'
 /** Rewriting the cache on every refresh would cost more than it saves. */
 const CACHE_WRITE_INTERVAL_MS = 5 * 60 * 1000
 let lastCacheWrite = 0
@@ -513,6 +577,14 @@ function writeCache(entries) {
   }
 }
 
+/** True when a previous run left a cache, i.e. the kickoff build is cheap. */
+function hasCache() {
+  try {
+    return readdirSync(CACHE_DIR).length > 0
+  } catch {
+    return false
+  }
+}
 // ---------------------------------------------------------------- loading
 
 /** In-process cache: file → compact session record (or a rejection). */
@@ -523,13 +595,16 @@ const rejectedEntry = (stamp) => ({ rejected: true, mtimeMs: stamp.mtimeMs, size
 /** Read every non-subagent session, yielding only while there is parsing to spread. */
 async function loadSessions(fresh) {
   const archived = archivedIds()
-  const files = sessionFiles(fresh)
+  const files = await sessionFiles(fresh)
   const sessions = []
   const stats = { warm: 0, cold: 0, parsed: 0, skipped: 0, appended: 0, cacheMs: 0 }
   let dirty = false
   let parsed = 0
 
+  let visited = 0
   for (const file of files) {
+    // a warm restart is a few hundred cheap steps; still hand the loop back
+    if (visited++ % 32 === 0) await breathe()
     const stamp = safeStat(file)
     if (stamp === undefined) continue
 
@@ -546,7 +621,7 @@ async function loadSessions(fresh) {
       if (warm.rejected !== true && warm.size < stamp.size && warm.bytesConsumed <= stamp.size) {
         // appended to: decode only the new frames
         if (parsed++ % 2 === 0) await breathe()
-        const record = readSession(file, stamp, warm)
+        const record = await readSession(file, stamp, warm)
         dirty = true
         if (record.rejected === true) {
           stats.skipped += 1
@@ -578,7 +653,7 @@ async function loadSessions(fresh) {
         } else if (cold.size < stamp.size) {
           // the log grew since the cache was written: decode only the new frames
           if (parsed++ % 2 === 0) await breathe()
-          const record = readSession(file, stamp, cold)
+          const record = await readSession(file, stamp, cold)
           dirty = true
           if (record.rejected === true) {
             stats.skipped += 1
@@ -595,7 +670,7 @@ async function loadSessions(fresh) {
 
     // only a parse is expensive enough to be worth yielding for
     if (parsed++ % 2 === 0) await breathe()
-    const record = readSession(file, stamp, undefined)
+    const record = await readSession(file, stamp, undefined)
     dirty = true
     if (record.rejected === true) {
       stats.skipped += 1
@@ -642,7 +717,7 @@ function bucketSessions(sessions) {
  * Attach `forkDepth` (the index of the `session/end-seed` marker that a fork
  * left in its own log) and `source` (the session that prefix was copied from).
  */
-function resolveLineage(sessions) {
+async function resolveLineage(sessions) {
   const byAge = [...sessions].sort((a, b) => a.createdAt - b.createdAt)
   const buckets = bucketSessions(byAge)
   for (const session of byAge) {
@@ -707,15 +782,18 @@ function measureForkPoint(session) {
   }
 }
 
-function measureSessions(sessions) {
+async function measureSessions(sessions) {
+  let visited = 0
   for (const session of sessions) {
+    // hundreds of sessions times their events add up
+    if (visited++ % 16 === 0) await breathe()
     measureCounts(session)
     measureForkPoint(session)
   }
 }
 
 /** Union sessions that share any prefix into families. */
-function groupFamilies(sessions) {
+async function groupFamilies(sessions) {
   const parent = new Map(sessions.map((session) => [session.id, session.id]))
   const find = (id) => {
     let cursor = id
@@ -979,11 +1057,11 @@ function layOutFamily(members) {
  * full-set answer, which pointed at sessions that are no longer drawn. Clones
  * keep the full-set lineage intact for the `all` variant.
  */
-function layOutVisible(members) {
+async function layOutVisible(members) {
   const visible = members.filter((session) => !session.archived)
   if (visible.length === 0) return undefined
   const clones = visible.map((session) => ({ ...session }))
-  resolveLineage(clones)
+  await resolveLineage(clones)
   for (const session of clones) measureForkPoint(session)
   return layOutFamily(clones)
 }
@@ -1036,11 +1114,11 @@ async function build(fresh, trigger) {
   const loaded = performance.now()
 
   // every session needs its lineage before families can be laid out
-  resolveLineage(sessions)
+  await resolveLineage(sessions)
   const lineage = performance.now()
-  measureSessions(sessions)
+  await measureSessions(sessions)
   const measured = performance.now()
-  const groups = groupFamilies(sessions)
+  const groups = await groupFamilies(sessions)
   const grouped = performance.now()
 
   const families = []
@@ -1048,7 +1126,7 @@ async function build(fresh, trigger) {
   for (const members of groups) {
     // `all` keeps the full lineage; `active` recomputes it without archived sessions
     const all = layOutFamily(members)
-    const active = layOutVisible(members)
+    const active = await layOutVisible(members)
     validate('all', all, problems)
     if (active !== undefined) validate('visible', active, problems)
     families.push({
@@ -1170,7 +1248,9 @@ export function apply(ctx) {
   // must never sit on the boot path.
   const kickoff = setTimeout(() => {
     ensureRoutes()
-    void requestBuild(false, 'kickoff')
+    // A cold build decodes the whole store (a minute on a large one). Never spend
+    // that behind the window at startup: the first request builds on demand.
+    if (hasCache()) void requestBuild(false, 'kickoff')
   }, FIRST_BUILD_DELAY_MS)
   const timer = setInterval(() => {
     ensureRoutes()
