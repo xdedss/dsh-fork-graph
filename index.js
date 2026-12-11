@@ -165,16 +165,17 @@ const countedAt = (record, index) => COUNTED_EVENTS.has(record.names[record.type
 
 /** Directory walks are syscall-heavy on Windows, so a periodic refresh reuses the list. */
 const FILE_LIST_TTL_MS = 3000
-let fileList = { at: 0, files: [] }
 
-async function sessionFiles(fresh) {
-  if (fresh !== true && Date.now() - fileList.at < FILE_LIST_TTL_MS) return fileList.files
+
+async function sessionFiles(state, fresh) {
+  if (!fresh && state.fileList !== undefined && Date.now() - state.fileList.at < FILE_LIST_TTL_MS) return { files: state.fileList.files, complete: false }
   const files = []
+  let complete = true
   let workspaces
   try {
     workspaces = readdirSync(SESSIONS, { withFileTypes: true })
   } catch {
-    return files
+    return { files: state.fileList?.files ?? [], complete: false }
   }
   for (const workspace of workspaces) {
     if (!workspace.isDirectory()) continue
@@ -182,6 +183,7 @@ async function sessionFiles(fresh) {
     try {
       sessions = readdirSync(join(SESSIONS, workspace.name), { withFileTypes: true })
     } catch {
+      complete = false
       continue
     }
     for (const session of sessions) {
@@ -191,14 +193,15 @@ async function sessionFiles(fresh) {
       try {
         names = readdirSync(dir)
       } catch {
+        complete = false
         continue
       }
       const file = names.find((name) => name.endsWith('.jsonl.zstd'))
       if (file !== undefined) files.push(join(dir, file))
     }
   }
-  fileList = { at: Date.now(), files }
-  return files
+  if (complete) state.fileList = { at: Date.now(), files }
+  return { files: complete ? files : [...new Set([...(state.fileList?.files ?? []), ...files])], complete }
 }
 
 function safeStat(file) {
@@ -294,7 +297,8 @@ function frameOffsets(buffer) {
  * were decoded, so a growing log can resume from there. A torn tail frame is not
  * consumed and is retried on the next pass.
  */
-async function ingest(file, record, from, size, onHeader) {
+async function ingest(file, record, from, size, onHeader, signal) {
+  signal.throwIfAborted()
   const buffer = from === 0 ? readFileSync(file) : readTail(file, from, size)
   const base = from
   const offsets = frameOffsets(buffer)
@@ -354,6 +358,7 @@ async function ingest(file, record, from, size, onHeader) {
     // one frame is cheap, but a big log has thousands: hand the loop back often
     if (index % 24 === 0 && performance.now() - frameStarted > 40) {
       await breathe()
+      signal.throwIfAborted()
       frameStarted = performance.now()
     }
     const start = offsets[index]
@@ -379,7 +384,7 @@ async function ingest(file, record, from, size, onHeader) {
  * Read one session log. `known` is the record already in memory (or on disk) for
  * this file: when the file has only grown, only its new frames are decoded.
  */
-async function readSession(file, stamp, known) {
+async function readSession(file, stamp, known, signal) {
   const appendable = known !== undefined
     && known.rejected !== true
     && known.size < stamp.size
@@ -411,9 +416,9 @@ async function readSession(file, stamp, known) {
     return 'ok'
   }
 
-  const started = await ingest(file, record, appendable ? record.bytesConsumed : 0, stamp.size, header)
+  const started = await ingest(file, record, appendable ? record.bytesConsumed : 0, stamp.size, header, signal)
   // the stored offset no longer starts a frame: parse the whole log again
-  if (started.restart === true) return await readSession(file, stamp, undefined)
+  if (started.restart === true) return await readSession(file, stamp, undefined, signal)
   record.mtimeMs = stamp.mtimeMs
   record.size = stamp.size
   record.bytesConsumed = started.consumed
@@ -448,8 +453,7 @@ const CACHE_ROOT = process.env.DSH_FORK_GRAPH_CACHE
 const CACHE_DIR = CACHE_ROOT.replace(/\.json$/i, '') + '-v' + CACHE_VERSION + '.d'
 /** Rewriting the cache on every refresh would cost more than it saves. */
 const CACHE_WRITE_INTERVAL_MS = 5 * 60 * 1000
-let lastCacheWrite = 0
-let warnedWriteFailure = false
+
 
 const cachePathFor = (file) => join(CACHE_DIR, createHash('sha1').update(file).digest('hex').slice(0, 16) + '.bin')
 
@@ -512,9 +516,9 @@ function decodeCache(buffer, file, stamp) {
   const count = Number(header.count)
   if (!Number.isInteger(count) || count < 0) return undefined
   const record = createRecord()
-  record.mtimeMs = stamp.mtimeMs
-  record.size = stamp.size
-  record.bytesConsumed = header.bytesConsumed ?? stamp.size
+  record.mtimeMs = header.mtimeMs
+  record.size = header.size
+  record.bytesConsumed = header.bytesConsumed ?? header.size
   record.id = header.id
   record.archivedKey = String(header.id ?? '').replace(/^session-/, '')
   record.short = header.short ?? record.archivedKey.slice(0, 8)
@@ -549,31 +553,32 @@ function readCache(file, stamp) {
   }
 }
 
-/** Write every entry, then drop cache files for sessions that no longer exist. */
-function writeCache(entries) {
-  const written = new Set()
+function writeCache(state, entries) {
   try {
     mkdirSync(CACHE_DIR, { recursive: true })
     for (const [file, entry] of entries) {
       const path = cachePathFor(file)
       writeFileSync(path, encodeCache({ ...entry, file }))
-      written.add(path)
     }
-    warnedWriteFailure = false
+    state.warnedWriteFailure = false
   } catch (error) {
-    if (!warnedWriteFailure) {
-      warnedWriteFailure = true
+    if (!state.warnedWriteFailure) {
+      state.warnedWriteFailure = true
       console.warn('[dsh-fork-graph] cache write failed:', error?.message ?? error)
     }
-    return
   }
+}
+
+function pruneCache(files) {
+  const live = new Set(files.map(cachePathFor))
   try {
     for (const name of readdirSync(CACHE_DIR)) {
+      if (!/^[0-9a-f]{16}\.bin$/.test(name)) continue
       const path = join(CACHE_DIR, name)
-      if (!written.has(path)) unlinkSync(path)
+      if (!live.has(path)) unlinkSync(path)
     }
   } catch {
-    // pruning is best effort
+    // A missing cache or a file in use is harmless.
   }
 }
 
@@ -587,15 +592,23 @@ function hasCache() {
 }
 // ---------------------------------------------------------------- loading
 
-/** In-process cache: file → compact session record (or a rejection). */
-const memoryCache = new Map()
 
 const rejectedEntry = (stamp) => ({ rejected: true, mtimeMs: stamp.mtimeMs, size: stamp.size })
 
 /** Read every non-subagent session, yielding only while there is parsing to spread. */
-async function loadSessions(fresh) {
+async function loadSessions(state, fresh) {
+  const { memoryCache, signal } = state
   const archived = archivedIds()
-  const files = await sessionFiles(fresh)
+  const previous = state.fileList?.files
+  const { files, complete } = await sessionFiles(state, fresh)
+  signal.throwIfAborted()
+  if (complete) {
+    const live = new Set(files)
+    for (const file of memoryCache.keys()) {
+      if (!live.has(file)) memoryCache.delete(file)
+    }
+    if (previous === undefined || previous.some((file) => !live.has(file))) pruneCache(files)
+  }
   const sessions = []
   const stats = { warm: 0, cold: 0, parsed: 0, skipped: 0, appended: 0, cacheMs: 0 }
   let dirty = false
@@ -605,10 +618,13 @@ async function loadSessions(fresh) {
   for (const file of files) {
     // a warm restart is a few hundred cheap steps; still hand the loop back
     if (visited++ % 32 === 0) await breathe()
-    const stamp = safeStat(file)
-    if (stamp === undefined) continue
-
+    signal.throwIfAborted()
     const warm = memoryCache.get(file)
+    const stamp = safeStat(file)
+    if (stamp === undefined) {
+      if (!complete && warm !== undefined && !warm.rejected) sessions.push(warm)
+      continue
+    }
     if (warm !== undefined) {
       if (warm.size === stamp.size && warm.mtimeMs === stamp.mtimeMs) {
         // a rejected log is not re-read until it changes
@@ -621,7 +637,8 @@ async function loadSessions(fresh) {
       if (warm.rejected !== true && warm.size < stamp.size && warm.bytesConsumed <= stamp.size) {
         // appended to: decode only the new frames
         if (parsed++ % 2 === 0) await breathe()
-        const record = await readSession(file, stamp, warm)
+        const record = await readSession(file, stamp, warm, signal)
+        signal.throwIfAborted()
         dirty = true
         if (record.rejected === true) {
           stats.skipped += 1
@@ -653,7 +670,8 @@ async function loadSessions(fresh) {
         } else if (cold.size < stamp.size) {
           // the log grew since the cache was written: decode only the new frames
           if (parsed++ % 2 === 0) await breathe()
-          const record = await readSession(file, stamp, cold)
+          const record = await readSession(file, stamp, cold, signal)
+          signal.throwIfAborted()
           dirty = true
           if (record.rejected === true) {
             stats.skipped += 1
@@ -670,7 +688,8 @@ async function loadSessions(fresh) {
 
     // only a parse is expensive enough to be worth yielding for
     if (parsed++ % 2 === 0) await breathe()
-    const record = await readSession(file, stamp, undefined)
+    const record = await readSession(file, stamp, undefined, signal)
+    signal.throwIfAborted()
     dirty = true
     if (record.rejected === true) {
       stats.skipped += 1
@@ -684,14 +703,14 @@ async function loadSessions(fresh) {
 
   // Writing is only worth it when the cache is about to go stale; the entries are
   // the live records, so this allocates nothing until then.
-  if (dirty && Date.now() - lastCacheWrite > CACHE_WRITE_INTERVAL_MS) {
+  if (dirty && Date.now() - state.lastCacheWrite > CACHE_WRITE_INTERVAL_MS) {
     const snapshot = new Map()
     for (const file of files) {
       const entry = memoryCache.get(file)
       if (entry !== undefined) snapshot.set(file, entry)
     }
-    writeCache(snapshot)
-    lastCacheWrite = Date.now()
+    writeCache(state, snapshot)
+    state.lastCacheWrite = Date.now()
   }
   for (const session of sessions) session.archived = archived.has(session.archivedKey)
   return { sessions, stats }
@@ -1076,16 +1095,14 @@ const DEBUG = process.env.DSH_FORK_GRAPH_DEBUG === '1'
  * cold start can be measured without attaching to the host's stdout.
  */
 const STATS_FILE = join(HERE, 'lib', 'assets', 'build-stats.json')
-let firstStats
-const recentStats = []
-
-function recordStats(stats) {
-  if (firstStats === undefined) firstStats = stats
+function recordStats(state, stats) {
+  state.firstStats ??= stats
+  const { recentStats } = state
   recentStats.unshift(stats)
   if (recentStats.length > 10) recentStats.length = 10
   try {
     mkdirSync(dirname(STATS_FILE), { recursive: true })
-    writeFileSync(STATS_FILE, JSON.stringify({ first: firstStats, last: stats, recent: recentStats }, null, 2))
+    writeFileSync(STATS_FILE, JSON.stringify({ first: state.firstStats, last: stats, recent: recentStats }, null, 2))
   } catch {
     // diagnostics only
   }
@@ -1108,9 +1125,10 @@ function validate(label, layout, problems) {
 }
 
 /** Convert the serializable data into the payload the client draws. */
-async function build(fresh, trigger) {
+async function build(state, fresh, trigger) {
   const started = performance.now()
-  const { sessions, stats: load } = await loadSessions(fresh)
+  const { sessions, stats: load } = await loadSessions(state, fresh)
+  state.signal.throwIfAborted()
   const loaded = performance.now()
 
   // every session needs its lineage before families can be laid out
@@ -1124,6 +1142,7 @@ async function build(fresh, trigger) {
   const families = []
   const problems = []
   for (const members of groups) {
+    state.signal.throwIfAborted()
     // `all` keeps the full lineage; `active` recomputes it without archived sessions
     const all = layOutFamily(members)
     const active = await layOutVisible(members)
@@ -1171,7 +1190,8 @@ async function build(fresh, trigger) {
     heapMB: Math.round(memory.heapUsed / 1048576),
     rssMB: Math.round(memory.rss / 1048576),
   }
-  recordStats(stats)
+  state.signal.throwIfAborted()
+  recordStats(state, stats)
   if (DEBUG) {
     console.log('[dsh-fork-graph] build ' + Object.entries(stats).map(([key, value]) => key + '=' + value).join(' '))
   }
@@ -1186,42 +1206,41 @@ async function build(fresh, trigger) {
 
 // ---------------------------------------------------------------- serving
 
-let latest = ''
-let building
-
 /** Rebuild once at a time; concurrent callers share the same promise. */
-function requestBuild(fresh, trigger) {
-  if (building !== undefined) return building
-  building = build(fresh === true, trigger)
+function requestBuild(state, fresh, trigger) {
+  if (state.signal.aborted) return Promise.resolve('')
+  if (state.building !== undefined) return state.building
+  state.building = build(state, fresh === true, trigger)
     .then((payload) => {
-      latest = JSON.stringify(payload)
+      state.signal.throwIfAborted()
+      state.latest = JSON.stringify(payload)
       try {
         mkdirSync(dirname(ASSET), { recursive: true })
-        writeFileSync(ASSET, latest)
+        writeFileSync(ASSET, state.latest)
       } catch {
         // the on-disk copy is only a debugging aid
       }
-      return latest
+      return state.latest
     })
     .catch((error) => {
-      // never break the host because the graph could not be built
-      console.error('[dsh-fork-graph] lineage build failed:', error)
-      return latest
+      if (!state.signal.aborted) console.error('[dsh-fork-graph] lineage build failed:', error)
+      return state.latest
     })
-    .finally(() => { building = undefined })
-  return building
+    .finally(() => { state.building = undefined })
+  return state.building
 }
 
-/** Host plugin body: serve the lineage, build it lazily, refresh while it is read. */
-export function apply(ctx) {
+function mount(ctx) {
+  const controller = new AbortController()
+  const state = { signal: controller.signal, memoryCache: new Map(), recentStats: [], latest: '', lastCacheWrite: 0 }
   const disposers = []
   let registered = false
   let lastServed = 0
 
   const answer = async () => {
     lastServed = Date.now()
-    if (latest === '') await requestBuild(false, 'first-request')
-    return new Response(latest === '' ? '{}' : latest, {
+    if (state.latest === '') await requestBuild(state, false, 'first-request')
+    return new Response(state.latest || '{}', {
       headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
     })
   }
@@ -1238,7 +1257,7 @@ export function apply(ctx) {
     claim(webServer, ROUTE, answer)
     // an action or a freshly opened panel must see the current directory
     claim(webServer, ROUTE_REBUILD, async () => {
-      await requestBuild(true, 'route')
+      await requestBuild(state, true, 'route')
       return answer()
     })
   }
@@ -1250,21 +1269,29 @@ export function apply(ctx) {
     ensureRoutes()
     // A cold build decodes the whole store (a minute on a large one). Never spend
     // that behind the window at startup: the first request builds on demand.
-    if (hasCache()) void requestBuild(false, 'kickoff')
+    if (hasCache()) void requestBuild(state, false, 'kickoff')
   }, FIRST_BUILD_DELAY_MS)
   const timer = setInterval(() => {
     ensureRoutes()
     // keep the snapshot warm only while something is actually reading it
-    if (Date.now() - lastServed < IDLE_REBUILD_WINDOW_MS) void requestBuild(false, 'timer')
+    if (Date.now() - lastServed < IDLE_REBUILD_WINDOW_MS) void requestBuild(state, false, 'timer')
   }, REFRESH_MS)
 
   return () => {
+    controller.abort()
+    state.memoryCache.clear()
+    state.fileList = undefined
+    state.latest = ''
     clearTimeout(kickoff)
     clearInterval(timer)
     for (const dispose of disposers) {
       if (typeof dispose === 'function') dispose()
     }
   }
+}
+
+export function apply(ctx) {
+  return typeof ctx?.effect === 'function' ? ctx.effect(() => mount(ctx), 'dsh-fork-graph: Host') : mount(ctx)
 }
 
 export const name = 'dsh-fork-graph'
