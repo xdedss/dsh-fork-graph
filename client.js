@@ -239,7 +239,7 @@ window.__ModuleLoader__.load({
     function subscribeGraph(listener, sessionId) {
       graphListeners.add(listener)
       if (graphListeners.size === 1) refreshTimer = setInterval(() => requestGraph(), POLL_MS)
-      if (latestGraph !== undefined) listener(latestGraph)
+      if (latestGraph !== undefined) listener(latestGraph, true)
       requestGraph([{ id: sessionId, kind: 'present', value: true }])
       return () => {
         graphListeners.delete(listener)
@@ -298,11 +298,14 @@ window.__ModuleLoader__.load({
       return changes
     }
 
-    /**
-     * The layout to draw. An archived conversation always shows the whole tree
-     * and cannot hide archived rows; an active one follows the toggle. A family
-     * of one simply draws root plus that session.
-     */
+    function summaryOf(data, id) {
+      const entry = data.index[id]
+      const family = data.families[entry?.family]
+      if (family === undefined) return undefined
+      return { archived: entry.archived, members: family.all.members, activeMembers: family.active?.members ?? 0 }
+    }
+
+    /** Archived conversations show the full tree. Active conversations follow the toggle. */
     function pickLayout(data, sessionId, showArchived) {
       const entry = data?.index?.[sessionId]
       if (entry === undefined) return undefined
@@ -483,7 +486,9 @@ window.__ModuleLoader__.load({
       }, [translate])
 
       const [data, setData] = useState(latestGraph)
-      const [failed, setFailed] = useState(false)
+      const [result, setResult] = useState(undefined)
+      const settled = result?.sessionId === sessionId
+      const failed = settled && result?.failed === true
       const [showArchived, setShowArchived] = useState(false)
       const [openPanel, setOpenPanel] = useState(false)
       const [position, setPosition] = useState(undefined)
@@ -496,7 +501,8 @@ window.__ModuleLoader__.load({
       const [hovered, setHovered] = useState(undefined)
       const [summary, setSummary] = useState(undefined)
       const [pageVisible, setPageVisible] = useState(() => !document.hidden)
-      const refreshGraph = openPanel && pageVisible !== false
+      const hasSession = typeof sessionId === 'string' && sessionId !== ''
+      const refreshGraph = hasSession && openPanel && pageVisible !== false
 
       const rootRef = useRef(undefined)
       const triggerRef = useRef(undefined)
@@ -504,13 +510,13 @@ window.__ModuleLoader__.load({
       const renameGuard = useRef(undefined)
 
       useEffect(() => {
-        if (openPanel) return undefined
+        if (!hasSession || openPanel) return undefined
         const controller = new AbortController()
         readJson(ROUTE_SUMMARY, controller.signal).then((next) => {
           if (!controller.signal.aborted) setSummary(next)
         }, () => {})
         return () => controller.abort()
-      }, [openPanel, sessionId])
+      }, [hasSession, openPanel, sessionId])
 
       useEffect(() => {
         if (!openPanel) return undefined
@@ -522,9 +528,16 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (!refreshGraph) return undefined
-        return subscribeGraph((next) => {
-          if (next !== undefined) setData(next)
-          setFailed(next === undefined)
+        setResult(undefined)
+        return subscribeGraph((next, cached) => {
+          if (next !== undefined) {
+            setData(next)
+            if (!cached) {
+              const hint = summaryOf(next, sessionId)
+              if (hint !== undefined) setSummary((previous) => ({ ...previous, [sessionId]: hint }))
+            }
+          }
+          if (!cached) setResult({ sessionId, failed: next === undefined })
         }, sessionId)
       }, [refreshGraph, sessionId])
 
@@ -591,7 +604,7 @@ window.__ModuleLoader__.load({
           setOpenPanel(false)
         }
         const onKeyDown = (event) => {
-          if (event.key !== 'Escape') return
+          if (event.key !== 'Escape' || event.target?.classList?.contains('dfg__rename')) return
           event.preventDefault()
           setOpenPanel(false)
           if (triggerRef.current !== null) triggerRef.current.focus()
@@ -729,7 +742,7 @@ window.__ModuleLoader__.load({
           onClick: openable ? () => { setOpenPanel(false); open(text.sessionId) } : undefined,
           onKeyDown: openable
             ? (event) => {
-              if (event.key !== 'Enter' && event.key !== ' ') return
+              if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
               event.preventDefault()
               setOpenPanel(false)
               open(text.sessionId)
@@ -766,6 +779,7 @@ window.__ModuleLoader__.load({
       }, [actions, busy, commitRename, draft, editing, hasStatusHook, open, run, sessionId, statusFlags, t])
       const rows = useMemo(() => visibleLayout?.rows.map(renderRow), [renderRow, visibleLayout])
 
+      if (!hasSession) return null
       const hint = summary?.[sessionId]
       const summaryCount = hint === undefined ? undefined
         : (hint.archived || showArchived ? hint.members : hint.activeMembers)
@@ -779,7 +793,7 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog',
           'aria-label': members === undefined ? t('trigger.title') : t('trigger.aria', { n: members }),
           title: t('trigger.title'),
-          onClick: () => { setPosition(undefined); setOpenPanel((value) => !value) },
+          onClick: () => { setPosition(undefined); setResult(undefined); setOpenPanel((value) => !value) },
         },
         h('svg', { width: 13, height: 13, viewBox: '0 0 14 14', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': 'true' },
           h('circle', { cx: 4, cy: 3, r: 1.6 }),
@@ -792,7 +806,7 @@ window.__ModuleLoader__.load({
 
       if (!openPanel) return shell(null)
       if (picked === undefined) {
-        const message = failed ? 'error.load' : data === undefined ? 'panel.loading' : 'panel.unavailable'
+        const message = !settled ? 'panel.loading' : failed ? 'error.load' : 'panel.unavailable'
         const placeholder = position === undefined ? null : ReactDOM.createPortal(h('div', {
           ref: panelRef,
           className: 'dfg__panel',

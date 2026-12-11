@@ -97,3 +97,46 @@ try {
 } finally {
   client.unmount()
 }
+const opened = []
+const feedback = createClientHarness({ sessionId: 'missing', services: {
+  uiWorkspace: { openSession: (id) => opened.push(id) },
+} })
+const statusText = () => feedback.find(({ props }) => props.role === 'status')?.props.children
+try {
+  feedback.requests.at(-1).resolve({})
+  feedback.click('dfg__trigger')
+  await feedback.flush()
+  feedback.requests.at(-1).resolve(graph)
+  await feedback.flush()
+  assert.equal(statusText(), 'No fork data for this session')
+  feedback.click('dfg__trigger')
+  await feedback.flush()
+  feedback.click('dfg__trigger')
+  await feedback.flush()
+  assert.equal(statusText(), 'Building fork graph…', 'unrelated cached data does not imply a missing tree during loading')
+  feedback.requests.at(-1).resolve({}, 500)
+  await feedback.flush()
+  assert.equal(statusText(), 'Could not read fork data')
+  feedback.click('dfg__trigger')
+  await feedback.flush()
+  feedback.update({ sessionId: 'root' })
+  await feedback.flush()
+  feedback.click('dfg__trigger')
+  await feedback.flush()
+
+  const two = { ...layout, members: 2, rows: [row, { ...row, index: 1, sessionId: 'other', title: 'Other' }, { ...layout.rows[1], index: 2 }] }
+  feedback.requests.at(-1).resolve({ families: [{ all: two, active: two }], index: { ...graph.index, other: { family: 0, archived: false } } })
+  await feedback.flush()
+  const other = feedback.find(({ props }) => props.title?.startsWith('Open conversation: Other'))
+  assert.ok(other)
+  const control = feedback.find(({ props }) => props['aria-label'] === 'Rename')
+  other.props.onKeyDown({ key: 'Enter', target: control, currentTarget: other, preventDefault: () => assert.fail('nested button activation was blocked') })
+  assert.deepEqual(opened, [])
+  other.props.onKeyDown({ key: 'Enter', target: other, currentTarget: other, preventDefault() {} })
+  await feedback.flush()
+  assert.deepEqual(opened, ['other'])
+  assert.match(feedback.find(({ props }) => props.className === 'dfg__trigger').props['aria-label'], /2 conversations/)
+  console.log('FEEDBACK CHECK OK — loading, retry feedback, keyboard actions and summary continuity')
+} finally {
+  feedback.unmount()
+}
