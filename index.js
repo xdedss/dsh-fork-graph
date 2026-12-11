@@ -15,21 +15,20 @@
  * rejected from its first frame. Appends are parsed from the last consumed byte
  * instead of re-reading the whole file.
  */
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
-import zlib from 'node:zlib'
+import { logFrames } from './session-log.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.DSH_HOME ?? join(homedir(), '.dsh')
 const SESSIONS = join(HOME, 'sessions')
 const ASSET = join(HERE, 'lib', 'assets', 'lineage.json')
 
-const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const ROUTE_REGISTRATION_MS = 250
 
 const ROUTE = '/plugins/dsh-fork-graph/lineage.json'
@@ -173,7 +172,7 @@ async function sessionFiles(state, fresh) {
   let complete = true
   let workspaces
   try {
-    workspaces = readdirSync(SESSIONS, { withFileTypes: true })
+    workspaces = await readdir(SESSIONS, { withFileTypes: true })
   } catch {
     return { files: state.fileList?.files ?? [], complete: false }
   }
@@ -181,7 +180,7 @@ async function sessionFiles(state, fresh) {
     if (!workspace.isDirectory()) continue
     let sessions
     try {
-      sessions = readdirSync(join(SESSIONS, workspace.name), { withFileTypes: true })
+      sessions = await readdir(join(SESSIONS, workspace.name), { withFileTypes: true })
     } catch {
       complete = false
       continue
@@ -191,7 +190,7 @@ async function sessionFiles(state, fresh) {
       const dir = join(SESSIONS, workspace.name, session.name)
       let names
       try {
-        names = readdirSync(dir)
+        names = await readdir(dir)
       } catch {
         complete = false
         continue
@@ -204,31 +203,27 @@ async function sessionFiles(state, fresh) {
   return { files: complete ? files : [...new Set([...(state.fileList?.files ?? []), ...files])], complete }
 }
 
-function safeStat(file) {
+async function safeStat(file) {
   try {
-    return statSync(file)
+    return await stat(file)
   } catch {
     return undefined
   }
 }
 
-/** Read `[from, size)` of a file without touching the bytes before it. */
-function readTail(file, from, size) {
-  const length = size - from
-  if (length <= 0) return Buffer.alloc(0)
-  const fd = openSync(file, 'r')
-  try {
-    const buffer = Buffer.alloc(length)
-    let read = 0
-    while (read < length) {
-      const chunk = readSync(fd, buffer, read, length - read, from + read)
-      if (chunk <= 0) break
-      read += chunk
-    }
-    return read === length ? buffer : buffer.subarray(0, read)
-  } finally {
-    closeSync(fd)
+const identityOf = (stamp) => `${stamp.dev}:${stamp.ino}:${stamp.birthtimeMs}`
+const matchesStamp = (record, stamp) => record.size === stamp.size && record.mtimeMs === stamp.mtimeMs
+  && (record.identity === undefined || record.identity === identityOf(stamp))
+
+/** Check both ends of the consumed prefix before trusting an append checkpoint. */
+async function checkpoint(file, end) {
+  const size = Math.min(256, end)
+  const sample = Buffer.alloc(size * 2)
+  for (const [offset, position] of [[0, 0], [size, end - size]]) {
+    const { bytesRead } = await file.read(sample, offset, size, position)
+    if (bytesRead !== size) return undefined
   }
+  return createHash('sha256').update(sample).digest('hex')
 }
 
 const TYPE_PREFIX = '{"type":"'
@@ -278,40 +273,16 @@ function quickEvent(line) {
   if (digits === 0) return undefined
   return { type, seq, time: value }
 }
-/** Offsets of every zstd frame magic inside a buffer. */
-function frameOffsets(buffer) {
-  const offsets = []
-  let at = buffer.indexOf(ZSTD_MAGIC, 0)
-  while (at !== -1) {
-    offsets.push(at)
-    at = buffer.indexOf(ZSTD_MAGIC, at + 4)
-  }
-  return offsets
-}
-
-
-/**
- * Feed one log into `record`, starting at `from` bytes.
- *
- * Returns `{ rejected, consumed }`: `consumed` is the offset up to which frames
- * were decoded, so a growing log can resume from there. A torn tail frame is not
- * consumed and is retried on the next pass.
- */
+/** Fold complete JSONL records and leave a torn compressed tail for the next read. */
 async function ingest(file, record, from, size, onHeader, signal) {
-  signal.throwIfAborted()
-  const buffer = from === 0 ? readFileSync(file) : readTail(file, from, size)
-  const base = from
-  const offsets = frameOffsets(buffer)
-  if (offsets.length === 0) return { rejected: false, consumed: base + buffer.length }
-  // an append must start on a frame boundary; otherwise the prefix is unusable
-  if (base > 0 && offsets[0] !== 0) return { rejected: false, consumed: base, restart: true }
-  let consumed = base + offsets[0]
+  let consumed = from
   let pending = ''
+  let endsOnLine = true
   let stopped = false
 
-  const handleLine = (line) => {
+  const handleLine = (line, complete = true) => {
     if (line.length === 0) return
-    const quick = quickEvent(line)
+    const quick = complete ? quickEvent(line) : undefined
     if (quick !== undefined && quick.type !== 'session/title') {
       pushEvent(record, quick.type, quick.time, quick.seq, line)
       return
@@ -347,91 +318,60 @@ async function ingest(file, record, from, size, onHeader, signal) {
     return false
   }
 
-  const finish = () => {
-    // a log can end inside a record; the old whole-file reader parsed that tail too
-    if (!stopped && pending.trim().length > 0) handleLine(pending)
-    return { rejected: false, consumed }
-  }
-
-  let frameStarted = performance.now()
-  for (let index = 0; index < offsets.length; index += 1) {
-    // one frame is cheap, but a big log has thousands: hand the loop back often
-    if (index % 24 === 0 && performance.now() - frameStarted > 40) {
+  let sliceStarted = performance.now()
+  for await (const { text, end, lineBoundary } of logFrames(file, from, size, signal)) {
+    if (lineBoundary !== undefined) endsOnLine = lineBoundary
+    consumed = end
+    if (handleText(text)) break
+    if (performance.now() - sliceStarted > 40) {
       await breathe()
       signal.throwIfAborted()
-      frameStarted = performance.now()
+      sliceStarted = performance.now()
     }
-    const start = offsets[index]
-    const end = index + 1 < offsets.length ? offsets[index + 1] : buffer.length
-    let text
-    try {
-      text = zlib.zstdDecompressSync(buffer.subarray(start, end)).toString('utf8')
-    } catch {
-      // A partially written tail frame: stop here and retry it next pass.
-      break
-    }
-    if (handleText(text)) {
-      consumed = base + end
-      return { rejected: true, consumed }
-    }
-    consumed = base + end
   }
 
-  return finish()
+  if (!stopped && pending.length > 0) handleLine(pending, false)
+  // A legacy frame may finish mid-line. Keep its complete records and reread on
+  // growth, since a compressed-frame offset cannot resume within that line.
+  return { consumed, resumable: endsOnLine && pending.length === 0 }
 }
 
-/**
- * Read one session log. `known` is the record already in memory (or on disk) for
- * this file: when the file has only grown, only its new frames are decoded.
- */
-async function readSession(file, stamp, known, signal) {
-  const appendable = known !== undefined
-    && known.rejected !== true
-    && known.size < stamp.size
-    && known.bytesConsumed <= stamp.size
-
-  const record = appendable ? known : createRecord()
-  if (!appendable) {
-    record.mtimeMs = stamp.mtimeMs
-    record.size = stamp.size
-    record.bytesConsumed = 0
-    record.id = undefined
-    record.cwd = ''
-    record.createdAt = undefined
-    record.title = undefined
-    record.origin = undefined
-  }
-
-  const header = (parsed) => {
-    const id = String(parsed.id ?? '')
-    if (record.id !== undefined && record.id !== id) {
-      // resuming after a rewrite: the header moved, so the prefix is stale
-      return 'stop'
+async function readSession(file, known, signal) {
+  signal.throwIfAborted()
+  const handle = await open(file, 'r')
+  try {
+    const stamp = await handle.stat()
+    const identity = identityOf(stamp)
+    const resumed = known?.checkpoint !== undefined && known.identity === identity
+      && known.size < stamp.size && known.bytesConsumed > 0 && known.bytesConsumed <= known.size
+      && known.checkpoint === await checkpoint(handle, known.bytesConsumed)
+    const record = resumed ? { ...known, names: [...known.names], nameIds: new Map(known.nameIds) } : createRecord()
+    const header = (parsed) => {
+      // Only the initial session header governs classification and identity.
+      if (record.id !== undefined) return
+      record.id = String(parsed.id ?? '')
+      record.cwd = parsed.cwd ?? ''
+      record.createdAt = typeof parsed.createdAt === 'number' ? parsed.createdAt : undefined
+      record.origin = parsed.origin
+      if (parsed.origin === SUBAGENT_ORIGIN) return 'stop'
     }
-    record.id = id
-    record.cwd = parsed.cwd ?? ''
-    record.createdAt = typeof parsed.createdAt === 'number' ? parsed.createdAt : undefined
-    record.origin = parsed.origin
-    if (parsed.origin === SUBAGENT_ORIGIN) return 'stop'
-    return 'ok'
+
+    const { consumed, resumable } = await ingest(handle, record, resumed ? known.bytesConsumed : 0, stamp.size, header, signal)
+    const metadata = { mtimeMs: stamp.mtimeMs, size: stamp.size, identity }
+    if (record.origin === SUBAGENT_ORIGIN || record.id === undefined || record.count === 0) return { ...metadata, rejected: true }
+    const archivedKey = record.id.replace(/^session-/, '')
+    return Object.assign(record, metadata, {
+      archivedKey,
+      short: archivedKey.slice(0, 8),
+      createdAt: record.createdAt ?? record.times[0],
+      title: record.title ?? '(untitled)',
+      bytesConsumed: consumed,
+      checkpoint: resumable && consumed > 0 ? await checkpoint(handle, consumed) : undefined,
+      resumed,
+    })
+  } finally {
+    await handle.close()
   }
-
-  const started = await ingest(file, record, appendable ? record.bytesConsumed : 0, stamp.size, header, signal)
-  // the stored offset no longer starts a frame: parse the whole log again
-  if (started.restart === true) return await readSession(file, stamp, undefined, signal)
-  record.mtimeMs = stamp.mtimeMs
-  record.size = stamp.size
-  record.bytesConsumed = started.consumed
-
-  if (record.origin === SUBAGENT_ORIGIN) return { rejected: true, size: stamp.size, mtimeMs: stamp.mtimeMs, bytesConsumed: stamp.size }
-  if (record.id === undefined || record.count === 0) return { rejected: true, size: stamp.size, mtimeMs: stamp.mtimeMs, bytesConsumed: stamp.size }
-
-  const archivedKey = record.id.replace(/^session-/, '')
-  record.short = archivedKey.slice(0, 8)
-  record.archivedKey = archivedKey
-  record.createdAt = record.createdAt ?? record.times[0]
-  record.title = record.title ?? '(untitled)'
-  return record
 }
 
 // ---------------------------------------------------------------- cache
@@ -470,6 +410,8 @@ function encodeCache(entry) {
     mtimeMs: entry.mtimeMs,
     size: entry.size,
     bytesConsumed: entry.bytesConsumed,
+    identity: entry.identity,
+    checkpoint: entry.checkpoint,
     id: entry.id,
     short: entry.short,
     cwd: entry.cwd,
@@ -509,17 +451,21 @@ function decodeCache(buffer, file, stamp) {
   }
   if (header?.version !== CACHE_VERSION || header.file !== file) return undefined
   // the entry may describe a prefix of a log that has grown since it was written
-  if (header.size > stamp.size) return undefined
-  if (header.bytesConsumed !== undefined && header.bytesConsumed > stamp.size) return undefined
+  if (!Number.isSafeInteger(header.size) || header.size < 0 || header.size > stamp.size) return undefined
+  if (header.identity !== undefined && header.identity !== identityOf(stamp)) return undefined
+  if (header.bytesConsumed !== undefined && (!Number.isSafeInteger(header.bytesConsumed) || header.bytesConsumed < 0 || header.bytesConsumed > header.size)) return undefined
   if (header.size === stamp.size && header.mtimeMs !== stamp.mtimeMs) return undefined
-  if (header.rejected === true) return { rejected: true, mtimeMs: header.mtimeMs, size: header.size }
+  if (header.rejected === true) return { rejected: true, mtimeMs: header.mtimeMs, size: header.size, identity: header.identity }
 
   const count = Number(header.count)
-  if (!Number.isInteger(count) || count < 0) return undefined
+  let offset = align8(newline + 1)
+  if (!Number.isSafeInteger(count) || count <= 0 || count > (buffer.length - offset) / 22) return undefined
   const record = createRecord()
   record.mtimeMs = header.mtimeMs
   record.size = header.size
   record.bytesConsumed = header.bytesConsumed ?? header.size
+  record.identity = header.identity
+  record.checkpoint = header.checkpoint
   record.id = header.id
   record.archivedKey = String(header.id ?? '').replace(/^session-/, '')
   record.short = header.short ?? record.archivedKey.slice(0, 8)
@@ -530,7 +476,6 @@ function decodeCache(buffer, file, stamp) {
   record.nameIds = new Map(record.names.map((name, index) => [name, index]))
   record.capacity = count
   record.count = count
-  let offset = align8(newline + 1)
   record.types = viewOrCopy(buffer, offset, Uint16Array, count)
   offset += count * 2
   record.times = viewOrCopy(buffer, offset, Float64Array, count)
@@ -545,53 +490,60 @@ function decodeCache(buffer, file, stamp) {
   return record
 }
 
-/** Read one session's cache entry; a missing or stale file is simply a miss. */
-function readCache(file, stamp) {
+async function readCache(file, stamp, signal) {
   try {
-    return decodeCache(readFileSync(cachePathFor(file)), file, stamp)
+    return decodeCache(await readFile(cachePathFor(file), { signal }), file, stamp)
   } catch {
     return undefined
   }
 }
 
-function writeCache(state, entries) {
+async function writeAtomically(path, contents, signal) {
+  const temporary = path + '.' + process.pid + '.' + randomUUID() + '.tmp'
   try {
-    mkdirSync(CACHE_DIR, { recursive: true })
-    for (const [file, entry] of entries) {
-      const path = cachePathFor(file)
-      writeFileSync(path, encodeCache({ ...entry, file }))
+    await writeFile(temporary, contents, { signal })
+    signal.throwIfAborted()
+    await rename(temporary, path)
+  } catch (error) {
+    await unlink(temporary).catch(() => {})
+    throw error
+  }
+}
+
+async function writeCache(state) {
+  const { dirtyFiles, memoryCache, signal } = state
+  try {
+    await mkdir(CACHE_DIR, { recursive: true })
+    for (const file of dirtyFiles) {
+      signal.throwIfAborted()
+      const entry = memoryCache.get(file)
+      if (entry !== undefined) await writeAtomically(cachePathFor(file), encodeCache({ ...entry, file }), signal)
+      dirtyFiles.delete(file)
     }
     state.warnedWriteFailure = false
   } catch (error) {
-    if (!state.warnedWriteFailure) {
+    if (!signal.aborted && !state.warnedWriteFailure) {
       state.warnedWriteFailure = true
       console.warn('[dsh-fork-graph] cache write failed:', error?.message ?? error)
     }
   }
 }
 
-function pruneCache(files) {
+async function pruneCache(files, signal) {
   const live = new Set(files.map(cachePathFor))
-  try {
-    for (const name of readdirSync(CACHE_DIR)) {
-      if (!/^[0-9a-f]{16}\.bin$/.test(name)) continue
-      const path = join(CACHE_DIR, name)
-      if (!live.has(path)) unlinkSync(path)
-    }
-  } catch {
-    // A missing cache or a file in use is harmless.
+  const entries = await readdir(CACHE_DIR).catch(() => [])
+  for (const name of entries) {
+    signal.throwIfAborted()
+    if (!/^[0-9a-f]{16}\.bin$/.test(name)) continue
+    const path = join(CACHE_DIR, name)
+    if (!live.has(path)) await unlink(path).catch(() => {})
   }
 }
 
-
 // ---------------------------------------------------------------- loading
 
-
-const rejectedEntry = (stamp) => ({ rejected: true, mtimeMs: stamp.mtimeMs, size: stamp.size })
-
-/** Read every non-subagent session, yielding only while there is parsing to spread. */
 async function loadSessions(state, fresh) {
-  const { memoryCache, signal } = state
+  const { memoryCache, dirtyFiles, signal } = state
   const archived = archivedIds()
   const previous = state.fileList?.files
   const { files, complete } = await sessionFiles(state, fresh)
@@ -599,114 +551,65 @@ async function loadSessions(state, fresh) {
   if (complete) {
     const live = new Set(files)
     for (const file of memoryCache.keys()) {
-      if (!live.has(file)) memoryCache.delete(file)
+      if (live.has(file)) continue
+      memoryCache.delete(file)
+      dirtyFiles.delete(file)
     }
-    if (previous === undefined || previous.some((file) => !live.has(file))) pruneCache(files)
+    if (previous === undefined || previous.some((file) => !live.has(file))) await pruneCache(files, signal)
   }
+
   const sessions = []
   const stats = { warm: 0, cold: 0, parsed: 0, skipped: 0, appended: 0, cacheMs: 0 }
-  let dirty = false
-  let parsed = 0
-
-  let visited = 0
   for (const file of files) {
-    // a warm restart is a few hundred cheap steps; still hand the loop back
-    if (visited++ % 32 === 0) await breathe()
     signal.throwIfAborted()
     const warm = memoryCache.get(file)
-    const stamp = safeStat(file)
+    const stamp = await safeStat(file)
     if (stamp === undefined) {
       if (!complete && warm !== undefined && !warm.rejected) sessions.push(warm)
       continue
     }
-    if (warm !== undefined) {
-      if (warm.size === stamp.size && warm.mtimeMs === stamp.mtimeMs) {
-        // a rejected log is not re-read until it changes
-        if (warm.rejected !== true) {
-          stats.warm += 1
-          sessions.push(warm)
-        }
-        continue
-      }
-      if (warm.rejected !== true && warm.size < stamp.size && warm.bytesConsumed <= stamp.size) {
-        // appended to: decode only the new frames
-        if (parsed++ % 2 === 0) await breathe()
-        const record = await readSession(file, stamp, warm, signal)
-        signal.throwIfAborted()
-        dirty = true
-        if (record.rejected === true) {
-          stats.skipped += 1
-          memoryCache.set(file, rejectedEntry(stamp))
-          continue
-        }
-        stats.appended += 1
-        memoryCache.set(file, record)
-        sessions.push(record)
-        continue
-      }
+    let known = warm
+    if (known === undefined) {
+      const started = performance.now()
+      known = await readCache(file, stamp, signal)
+      stats.cacheMs += performance.now() - started
     }
-
-    if (warm === undefined) {
-      const decodeStarted = performance.now()
-      const cold = readCache(file, stamp)
-      stats.cacheMs += Math.round(performance.now() - decodeStarted)
-      if (cold !== undefined) {
-        if (cold.rejected === true) {
-          if (cold.size === stamp.size) {
-            memoryCache.set(file, rejectedEntry(stamp))
-            continue
-          }
-        } else if (cold.size === stamp.size) {
-          stats.cold += 1
-          memoryCache.set(file, cold)
-          sessions.push(cold)
-          continue
-        } else if (cold.size < stamp.size) {
-          // the log grew since the cache was written: decode only the new frames
-          if (parsed++ % 2 === 0) await breathe()
-          const record = await readSession(file, stamp, cold, signal)
-          signal.throwIfAborted()
-          dirty = true
-          if (record.rejected === true) {
-            stats.skipped += 1
-            memoryCache.set(file, rejectedEntry(stamp))
-            continue
-          }
-          stats.appended += 1
-          memoryCache.set(file, record)
-          sessions.push(record)
-          continue
-        }
-      }
-    }
-
-    // only a parse is expensive enough to be worth yielding for
-    if (parsed++ % 2 === 0) await breathe()
-    const record = await readSession(file, stamp, undefined, signal)
     signal.throwIfAborted()
-    dirty = true
-    if (record.rejected === true) {
-      stats.skipped += 1
-      memoryCache.set(file, rejectedEntry(stamp))
+    if (known !== undefined && matchesStamp(known, stamp)) {
+      if (warm === undefined) memoryCache.set(file, known)
+      if (!known.rejected) {
+        stats[warm === undefined ? 'cold' : 'warm'] += 1
+        sessions.push(known)
+      }
       continue
     }
-    stats.parsed += 1
+
+    let record
+    try {
+      record = await readSession(file, known, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
+      if (warm !== undefined && !warm.rejected) sessions.push(warm)
+      continue
+    }
+    signal.throwIfAborted()
     memoryCache.set(file, record)
-    sessions.push(record)
+    dirtyFiles.add(file)
+    if (record.rejected) {
+      stats.skipped += 1
+    } else {
+      stats[record.resumed ? 'appended' : 'parsed'] += 1
+      sessions.push(record)
+    }
   }
 
-  // Writing is only worth it when the cache is about to go stale; the entries are
-  // the live records, so this allocates nothing until then.
-  if (dirty && Date.now() - state.lastCacheWrite > CACHE_WRITE_INTERVAL_MS) {
-    const snapshot = new Map()
-    for (const file of files) {
-      const entry = memoryCache.get(file)
-      if (entry !== undefined) snapshot.set(file, entry)
-    }
-    writeCache(state, snapshot)
+  if (dirtyFiles.size > 0 && Date.now() - state.lastCacheWrite > CACHE_WRITE_INTERVAL_MS) {
+    await writeCache(state)
     state.lastCacheWrite = Date.now()
   }
   for (const session of sessions) session.archived = archived.has(session.archivedKey)
+  stats.cacheMs = Math.round(stats.cacheMs)
   return { sessions, stats }
 }
 
@@ -1216,19 +1119,20 @@ function requestBuild(state, fresh, trigger) {
   if (state.signal.aborted) return Promise.resolve('')
   if (state.building !== undefined) return state.building
   state.building = build(state, fresh === true, trigger)
-    .then((payload) => {
+    .then(async (payload) => {
       state.signal.throwIfAborted()
       state.latest = JSON.stringify(payload)
       const summary = JSON.stringify(graphSummary(payload))
       if (summary !== state.summary) {
         state.summary = summary
         try {
-          mkdirSync(CACHE_DIR, { recursive: true })
-          writeFileSync(SUMMARY_FILE, summary)
+          await mkdir(CACHE_DIR, { recursive: true })
+          await writeAtomically(SUMMARY_FILE, summary, state.signal)
         } catch {
           // The title-bar summary can still be served from memory.
         }
       }
+      state.signal.throwIfAborted()
       try {
         mkdirSync(dirname(ASSET), { recursive: true })
         writeFileSync(ASSET, state.latest)
@@ -1247,7 +1151,7 @@ function requestBuild(state, fresh, trigger) {
 
 function mount(ctx) {
   const controller = new AbortController()
-  const state = { signal: controller.signal, memoryCache: new Map(), recentStats: [], latest: '', lastCacheWrite: 0 }
+  const state = { signal: controller.signal, memoryCache: new Map(), dirtyFiles: new Set(), recentStats: [], latest: '', lastCacheWrite: 0 }
   const disposers = []
   let registered = false
   let registrationTimer
@@ -1297,6 +1201,7 @@ function mount(ctx) {
   return () => {
     controller.abort()
     state.memoryCache.clear()
+    state.dirtyFiles.clear()
     state.fileList = undefined
     state.latest = ''
     state.summary = undefined

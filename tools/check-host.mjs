@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { zstdCompressSync } from 'node:zlib'
@@ -82,7 +82,21 @@ try {
     assert.equal(totalOfLeaf(await instance.request('lineage-rebuild')), totalOfLeaf(initial) + 1)
 
     const cacheDir = join(home, 'cache-v2.d')
-    assert.equal(readdirSync(cacheDir).filter((name) => name.endsWith('.bin')).length, 5)
+    const entriesBefore = readdirSync(cacheDir).filter((name) => name.endsWith('.bin'))
+    assert.equal(entriesBefore.length, 5)
+    const stableEntry = entriesBefore.map((name) => join(cacheDir, name))
+      .find((path) => readFileSync(path).subarray(0, 1024).includes(Buffer.from(base)))
+    assert.ok(stableEntry)
+    utimesSync(stableEntry, 1000, 1000)
+    const stableStamp = statSync(stableEntry).mtimeMs
+    const now = Date.now
+    try {
+      Date.now = () => now() + 310_000
+      await instance.request('lineage-rebuild')
+    } finally {
+      Date.now = now
+    }
+    assert.equal(statSync(stableEntry).mtimeMs, stableStamp, 'flushing a changed log preserves unchanged cache files')
     rmSync(removed)
     const afterRemoval = await instance.request('lineage-rebuild')
     assert.equal(afterRemoval.index[other], undefined)
@@ -94,7 +108,13 @@ try {
     instance = mount(host)
     assert.equal((await instance.request('lineage-summary'))[other], undefined)
     assert.deepEqual(stable(await instance.request('lineage-rebuild')), stable(afterRemoval))
-    console.log('HOST CHECK OK — both layouts, exact fork boundaries, archive, append, removal and remount')
+    const oldSize = statSync(growing).size
+    log(leaf, 1002, Array.from({ length: 40 }, (_, seq) => event('user/message', seq, { text: 'replacement' })))
+    assert.ok(statSync(growing).size > oldSize)
+    const rewritten = await instance.request('lineage-rebuild')
+    assert.equal(totalOfLeaf(rewritten), 40, 'a larger replacement is not treated as an append')
+    assert.notEqual(rewritten.index[leaf].family, rewritten.index[base].family)
+    console.log('HOST CHECK OK — layouts, fork boundaries, archive, append, replacement, removal and remount')
   }
 } finally {
   instance?.dispose()
