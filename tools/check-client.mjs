@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { createClientHarness } from './client-harness.mjs'
 
 let archived = []
-const client = createClientHarness({ services: {
+let selectStatus
+const statuses = new Map([['root', { running: true }]])
+const client = createClientHarness({ props: {
+  useSessionStatus: (selector) => { selectStatus = selector; return selector(statuses) },
+}, services: {
   sessions: { list: { getSnapshot: () => ({ ids: ['root'], byId: { root: { title: 'Initial' } } }) } },
   uiWorkspace: {
     archiveSession: async (id) => { archived = [id] },
@@ -30,7 +34,18 @@ try {
   rebuilds()[0].resolve(graph)
   await client.flush()
   assert.ok(client.find(({ props }) => props.role === 'dialog'))
-  assert.ok(client.find(({ props }) => props.className?.includes('dfg__row--current')))
+  const currentRow = () => client.find(({ props }) => props.className?.includes('dfg__row--current'))
+  const current = currentRow()
+  assert.ok(current)
+  assert.ok(client.find(({ props }) => props.className === 'dfg__spin'))
+  const flags = selectStatus(statuses)
+  statuses.set('unrelated', { completionUnread: true })
+  assert.equal(selectStatus(statuses), flags)
+  const rail = client.find(({ props }) => props.className === 'dfg__railwrap')
+  rail.props.onMouseMove({ currentTarget: { getBoundingClientRect: () => ({ top: 0 }) }, clientY: 26 })
+  await client.flush()
+  assert.equal(currentRow(), current, 'hover reuses the existing session rows')
+  assert.ok(client.find(({ props }) => props.className === 'dfg__hover'))
 
   await client.advance(30_000)
   assert.equal(rebuilds().length, 2)
@@ -39,6 +54,8 @@ try {
   assert.equal(rebuilds()[1].signal.aborted, true)
   assert.equal(rebuilds().length, 2)
   assert.equal(client.find(({ props }) => props.role === 'dialog'), undefined)
+  assert.equal(currentRow(), undefined)
+  assert.equal(selectStatus(statuses), '')
 
   client.click('dfg__trigger')
   await client.flush()
@@ -61,7 +78,14 @@ try {
   assert.equal(rebuilds().length, 5)
   assert.ok(client.find(({ props }) => props.className === 'dfg__locked'))
 
-  await client.advance(30_000)
+  client.document.hidden = true
+  client.document.dispatchEvent(new Event('visibilitychange'))
+  await client.advance(180_000)
+  assert.equal(rebuilds().length, 5)
+  client.document.hidden = false
+  client.document.dispatchEvent(new Event('visibilitychange'))
+  await client.flush()
+  assert.equal(rebuilds().length, 6)
   const inFlight = rebuilds().at(-1)
   const count = rebuilds().length
   client.unmount()

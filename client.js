@@ -178,6 +178,7 @@ window.__ModuleLoader__.load({
     let latestGraph
     let rebuilding
     let retryTimer
+    let refreshTimer
     const graphListeners = new Set()
     const expectedChanges = new Map()
 
@@ -237,12 +238,14 @@ window.__ModuleLoader__.load({
 
     function subscribeGraph(listener, sessionId) {
       graphListeners.add(listener)
+      if (graphListeners.size === 1) refreshTimer = setInterval(() => requestGraph(), POLL_MS)
       if (latestGraph !== undefined) listener(latestGraph)
       requestGraph([{ id: sessionId, kind: 'present', value: true }])
       return () => {
         graphListeners.delete(listener)
         if (graphListeners.size > 0) return
         expectedChanges.clear()
+        clearInterval(refreshTimer)
         clearTimeout(retryTimer)
         retryTimer = undefined
         const request = rebuilding
@@ -378,7 +381,7 @@ window.__ModuleLoader__.load({
     const EVENTS_TEXT = (total, delta) => String(total) + (delta > 0 ? '  (+' + String(delta) + ')' : '')
 
     /** Everything one row renders, derived from the payload row plus live status. */
-    function describeRow(t, row, sessionId, status) {
+    function describeRow(t, row, sessionId, statusFlags) {
       if (row.kind === 'root') {
         return { label: 'root', className: 'dfg__label dfg__label--root', events: '', age: age(t, row.time) }
       }
@@ -400,8 +403,8 @@ window.__ModuleLoader__.load({
         clickable: row.sessionId !== sessionId,
         sessionId: row.sessionId,
         archived: row.archived === true,
-        running: status !== undefined && status.running === true,
-        unread: status !== undefined && status.completionUnread === true,
+        running: (statusFlags & 1) !== 0,
+        unread: (statusFlags & 2) !== 0,
       }
     }
 
@@ -470,15 +473,14 @@ window.__ModuleLoader__.load({
       const translate = typeof props.t === 'function'
         ? props.t
         : (typeof props.boundT === 'function' ? props.boundT : fallbackT)
-      const t = (key, params) => {
+      const t = useCallback((key, params) => {
         try {
           const text = translate(key, params)
           return typeof text === 'string' && text !== '' ? text : fallbackT(key, params)
         } catch {
           return fallbackT(key, params)
         }
-      }
-      const statusMap = hookOf(props, 'useSessionStatus')((state) => state)
+      }, [translate])
 
       const [data, setData] = useState(latestGraph)
       const [failed, setFailed] = useState(false)
@@ -493,6 +495,8 @@ window.__ModuleLoader__.load({
       /** Row index under the pointer, so the highlight spans the rail too. */
       const [hovered, setHovered] = useState(undefined)
       const [summary, setSummary] = useState(undefined)
+      const [pageVisible, setPageVisible] = useState(() => !document.hidden)
+      const refreshGraph = openPanel && pageVisible !== false
 
       const rootRef = useRef(undefined)
       const triggerRef = useRef(undefined)
@@ -510,16 +514,19 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (!openPanel) return undefined
-        const unsubscribe = subscribeGraph((next) => {
+        const updateVisibility = () => setPageVisible(!document.hidden)
+        updateVisibility()
+        document.addEventListener('visibilitychange', updateVisibility)
+        return () => document.removeEventListener('visibilitychange', updateVisibility)
+      }, [openPanel])
+
+      useEffect(() => {
+        if (!refreshGraph) return undefined
+        return subscribeGraph((next) => {
           if (next !== undefined) setData(next)
           setFailed(next === undefined)
         }, sessionId)
-        const timer = setInterval(() => requestGraph(), POLL_MS)
-        return () => {
-          clearInterval(timer)
-          unsubscribe()
-        }
-      }, [openPanel, sessionId])
+      }, [refreshGraph, sessionId])
 
       // an archived conversation starts with archived sessions visible
       useEffect(() => {
@@ -531,13 +538,25 @@ window.__ModuleLoader__.load({
         [data, sessionId, showArchived],
       )
 
+      const visibleLayout = openPanel ? picked?.layout : undefined
+      const selectStatus = useCallback((state) => {
+        if (visibleLayout === undefined || state === undefined) return ''
+        return visibleLayout.rows.map(({ sessionId: id }) => {
+          const status = id === undefined ? undefined : state.get(id)
+          return (status?.running === true ? 1 : 0) | (status?.completionUnread === true ? 2 : 0)
+        }).join('')
+      }, [visibleLayout])
+      const statusFlags = hookOf(props, 'useSessionStatus')(selectStatus)
+      const hasStatusHook = typeof props.useSessionStatus === 'function'
+      const rail = useMemo(() => visibleLayout === undefined ? null : h(Rail, { layout: visibleLayout }), [visibleLayout])
+
       // Grow the panel with the tree: a column per lane plus room for the
       // longest title, so titles are not clipped.
       const desiredWidth = useMemo(() => {
-        if (picked === undefined) return 420
-        const longest = picked.layout.rows.reduce((width, row) => Math.max(width, textWidth(row.title ?? '')), 0)
-        return picked.layout.lanes * LANE_W + Math.min(640, Math.max(300, longest + TEXT_BASE))
-      }, [picked])
+        if (visibleLayout === undefined) return 420
+        const longest = visibleLayout.rows.reduce((width, row) => Math.max(width, textWidth(row.title ?? '')), 0)
+        return visibleLayout.lanes * LANE_W + Math.min(640, Math.max(300, longest + TEXT_BASE))
+      }, [visibleLayout])
 
       const place = useCallback((wanted) => {
         const trigger = triggerRef.current
@@ -545,7 +564,9 @@ window.__ModuleLoader__.load({
         const rect = trigger.getBoundingClientRect()
         const width = Math.min(PANEL_MAX, Math.max(420, wanted), window.innerWidth - 16)
         const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
-        setPosition({ left, top: rect.bottom + 6, width })
+        const top = rect.bottom + 6
+        setPosition((current) => current?.left === left && current.top === top && current.width === width
+          ? current : { left, top, width })
       }, [])
 
       useEffect(() => {
@@ -587,7 +608,7 @@ window.__ModuleLoader__.load({
       // reaches the client stores before it reaches the logs. Poll the stores
       // instead of subscribing: the graph only needs a coarse "something moved".
       useEffect(() => {
-        if (!openPanel || typeof readStores !== 'function') return undefined
+        if (!refreshGraph || typeof readStores !== 'function') return undefined
         let previous
         const read = () => {
           try {
@@ -608,7 +629,7 @@ window.__ModuleLoader__.load({
           if (changes.length > 0) requestGraph(changes)
         }, NATIVE_POLL_MS)
         return () => { clearInterval(timer) }
-      }, [openPanel, readStores])
+      }, [refreshGraph, readStores])
 
       /** Run one session action, then redraw; a refused archive asks first. */
       const run = useCallback((sessionId_, work, change) => {
@@ -630,46 +651,7 @@ window.__ModuleLoader__.load({
           .finally(() => { setBusy(undefined) })
       }, [actions])
 
-      const hint = summary?.[sessionId]
-      const summaryCount = hint === undefined ? undefined
-        : (hint.archived || showArchived ? hint.members : hint.activeMembers)
-      const members = openPanel ? picked?.layout.members ?? summaryCount : summaryCount ?? picked?.layout.members
-      const shell = (panel) => h('div', { ref: rootRef, className: 'dfg' },
-        h('button', {
-          ref: triggerRef,
-          type: 'button',
-          className: 'dfg__trigger',
-          'aria-expanded': openPanel,
-          'aria-haspopup': 'dialog',
-          'aria-label': members === undefined ? t('trigger.title') : t('trigger.aria', { n: members }),
-          title: t('trigger.title'),
-          onClick: () => { setPosition(undefined); setOpenPanel((value) => !value) },
-        },
-        h('svg', { width: 13, height: 13, viewBox: '0 0 14 14', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': 'true' },
-          h('circle', { cx: 4, cy: 3, r: 1.6 }),
-          h('circle', { cx: 4, cy: 11, r: 1.6 }),
-          h('circle', { cx: 10.5, cy: 7, r: 1.6 }),
-          h('path', { d: 'M4 4.6v4.8' }),
-          h('path', { d: 'M4 7h3.2a1.8 1.8 0 0 0 1.8-1.8V8.6' })),
-        members === undefined ? null : h('span', null, t('trigger.sessions', { n: members }))),
-        openPanel ? panel : null)
-
-      if (picked === undefined) {
-        const message = failed ? 'error.load' : data === undefined ? 'panel.loading' : 'panel.unavailable'
-        const placeholder = !openPanel || position === undefined ? null : ReactDOM.createPortal(h('div', {
-          ref: panelRef,
-          className: 'dfg__panel',
-          role: 'dialog',
-          'aria-label': t('panel.label'),
-          style: position,
-        }, h('div', { className: 'dfg__note', role: 'status' }, t(message))), document.body)
-        return shell(placeholder)
-      }
-
-      const { layout, locked } = picked
-      const hasStatusHook = typeof props.useSessionStatus === 'function'
-
-      const commitRename = () => {
+      const commitRename = useCallback(() => {
         const target = editing
         if (target === undefined || renameGuard.current === target) {
           setEditing(undefined)
@@ -680,11 +662,12 @@ window.__ModuleLoader__.load({
         setEditing(undefined)
         if (title === '') return
         run(target, () => actions.rename(target, title), { id: target, kind: 'rename', value: title })
-      }
+      }, [actions, draft, editing, run])
 
       /** One row: status marker, title (or rename input), counters, then actions. */
-      const renderRow = (row) => {
-        const text = describeRow(t, row, sessionId, statusMap?.get(row.sessionId))
+      const renderRow = useCallback((row) => {
+        const flags = Number(statusFlags?.[row.index])
+        const text = describeRow(t, row, sessionId, flags)
         const renaming = editing !== undefined && editing === row.sessionId
         const archived = text.archived === true
         const forkFrom = row.forkFrom ?? (row.sessionId === undefined ? undefined : { sessionId: row.sessionId })
@@ -780,8 +763,47 @@ window.__ModuleLoader__.load({
         h('span', { key: 'events', className: 'dfg__events' }, text.events),
         h('span', { key: 'age', className: 'dfg__age' }, text.age),
         h('span', { key: 'actions', className: 'dfg__actions' }, actionsCell))
+      }, [actions, busy, commitRename, draft, editing, hasStatusHook, open, run, sessionId, statusFlags, t])
+      const rows = useMemo(() => visibleLayout?.rows.map(renderRow), [renderRow, visibleLayout])
+
+      const hint = summary?.[sessionId]
+      const summaryCount = hint === undefined ? undefined
+        : (hint.archived || showArchived ? hint.members : hint.activeMembers)
+      const members = openPanel ? picked?.layout.members ?? summaryCount : summaryCount ?? picked?.layout.members
+      const shell = (panel) => h('div', { ref: rootRef, className: 'dfg' },
+        h('button', {
+          ref: triggerRef,
+          type: 'button',
+          className: 'dfg__trigger',
+          'aria-expanded': openPanel,
+          'aria-haspopup': 'dialog',
+          'aria-label': members === undefined ? t('trigger.title') : t('trigger.aria', { n: members }),
+          title: t('trigger.title'),
+          onClick: () => { setPosition(undefined); setOpenPanel((value) => !value) },
+        },
+        h('svg', { width: 13, height: 13, viewBox: '0 0 14 14', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': 'true' },
+          h('circle', { cx: 4, cy: 3, r: 1.6 }),
+          h('circle', { cx: 4, cy: 11, r: 1.6 }),
+          h('circle', { cx: 10.5, cy: 7, r: 1.6 }),
+          h('path', { d: 'M4 4.6v4.8' }),
+          h('path', { d: 'M4 7h3.2a1.8 1.8 0 0 0 1.8-1.8V8.6' })),
+        members === undefined ? null : h('span', null, t('trigger.sessions', { n: members }))),
+        openPanel ? panel : null)
+
+      if (!openPanel) return shell(null)
+      if (picked === undefined) {
+        const message = failed ? 'error.load' : data === undefined ? 'panel.loading' : 'panel.unavailable'
+        const placeholder = position === undefined ? null : ReactDOM.createPortal(h('div', {
+          ref: panelRef,
+          className: 'dfg__panel',
+          role: 'dialog',
+          'aria-label': t('panel.label'),
+          style: position,
+        }, h('div', { className: 'dfg__note', role: 'status' }, t(message))), document.body)
+        return shell(placeholder)
       }
-      const rows = layout.rows.map(renderRow)
+
+      const { layout, locked } = picked
 
       const head = h('div', { className: 'dfg__head' },
         h('span', { className: 'dfg__title' },
@@ -840,7 +862,7 @@ window.__ModuleLoader__.load({
           setOpenPanel(false)
           open(target.sessionId)
         },
-      }, h(Rail, { layout })),
+      }, rail),
       h('div', { className: 'dfg__rows', style: { paddingTop: PAD_TOP, paddingBottom: PAD_TOP } }, rows))
 
       const stopStrip = stopRequest === undefined ? null : h('div', { className: 'dfg__confirm' },
