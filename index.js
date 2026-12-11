@@ -629,20 +629,42 @@ function bucketSessions(sessions) {
   return buckets
 }
 
-/**
- * Attach `forkDepth` (the index of the `session/end-seed` marker that a fork
- * left in its own log) and `source` (the session that prefix was copied from).
- */
-async function resolveLineage(sessions) {
+/** Share expensive comparisons across both layouts, without holding an unbounded pair table. */
+function cachePrefixes() {
+  const pairs = new Map()
+  let entries = 0
+  return (a, b) => {
+    const saved = pairs.get(a.fpLow)?.get(b.fpLow) ?? pairs.get(b.fpLow)?.get(a.fpLow)
+    if (saved !== undefined) return saved
+    const length = commonPrefix(a, b)
+    if (length >= 256 && entries < 32768) {
+      let matches = pairs.get(a.fpLow)
+      if (matches === undefined) pairs.set(a.fpLow, matches = new Map())
+      matches.set(b.fpLow, length)
+      entries += 1
+    }
+    return length
+  }
+}
+
+/** Find the copied source and its end-seed marker within this set of sessions. */
+async function resolveLineage(sessions, prefixLength, signal) {
   const byAge = [...sessions].sort((a, b) => a.createdAt - b.createdAt)
   const buckets = bucketSessions(byAge)
+  let comparisons = 0
+  let sliceStarted = performance.now()
   for (const session of byAge) {
     let shared = 0
     let source
     for (const candidate of buckets.get(bucketKey(session))) {
       if (candidate.createdAt > session.createdAt) break
       if (candidate === session) continue
-      const length = commonPrefix(session, candidate)
+      if (++comparisons % 64 === 0 && performance.now() - sliceStarted > 40) {
+        await breathe()
+        signal.throwIfAborted()
+        sliceStarted = performance.now()
+      }
+      const length = prefixLength(session, candidate)
       // a candidate that was itself forked deeper cannot be this session's source
       if (length === 0 || length < candidate.forkDepth) continue
       if (length > shared) {
@@ -670,6 +692,7 @@ async function resolveLineage(sessions) {
 
 /** Content counters and the head timestamp; independent of lineage. */
 function measureCounts(session) {
+  if (session.countBefore?.length === session.count + 1) return
   const countBefore = new Int32Array(session.count + 1)
   let counted = 0
   let lastCountedTime
@@ -708,22 +731,22 @@ async function measureSessions(sessions) {
   }
 }
 
-/** Union sessions that share any prefix into families. */
-async function groupFamilies(sessions) {
+/** A matching first event is enough to share a family. Join each bucket in one pass. */
+function groupFamilies(sessions) {
   const parent = new Map(sessions.map((session) => [session.id, session.id]))
   const find = (id) => {
-    let cursor = id
-    while (parent.get(cursor) !== cursor) cursor = parent.get(cursor)
-    return cursor
+    while (parent.get(id) !== id) {
+      const next = parent.get(id)
+      parent.set(id, parent.get(next))
+      id = next
+    }
+    return id
   }
   for (const bucket of bucketSessions(sessions).values()) {
-    for (let i = 0; i < bucket.length; i += 1) {
-      for (let j = i + 1; j < bucket.length; j += 1) {
-        if (commonPrefix(bucket[i], bucket[j]) === 0) continue
-        const left = find(bucket[i].id)
-        const right = find(bucket[j].id)
-        if (left !== right) parent.set(left, right)
-      }
+    if (bucket[0].count === 0) continue
+    const representative = find(bucket[0].id)
+    for (let index = 1; index < bucket.length; index += 1) {
+      parent.set(find(bucket[index].id), representative)
     }
   }
   const grouped = new Map()
@@ -973,11 +996,11 @@ function layOutFamily(members) {
  * full-set answer, which pointed at sessions that are no longer drawn. Clones
  * keep the full-set lineage intact for the `all` variant.
  */
-async function layOutVisible(members) {
+async function layOutVisible(members, prefixLength, signal) {
   const visible = members.filter((session) => !session.archived)
   if (visible.length === 0) return undefined
   const clones = visible.map((session) => ({ ...session }))
-  await resolveLineage(clones)
+  await resolveLineage(clones, prefixLength, signal)
   for (const session of clones) measureForkPoint(session)
   return layOutFamily(clones)
 }
@@ -1028,12 +1051,12 @@ async function build(state, fresh, trigger) {
   state.signal.throwIfAborted()
   const loaded = performance.now()
 
-  // every session needs its lineage before families can be laid out
-  await resolveLineage(sessions)
+  const prefixLength = cachePrefixes()
+  await resolveLineage(sessions, prefixLength, state.signal)
   const lineage = performance.now()
   await measureSessions(sessions)
   const measured = performance.now()
-  const groups = await groupFamilies(sessions)
+  const groups = groupFamilies(sessions)
   const grouped = performance.now()
 
   const families = []
@@ -1042,7 +1065,7 @@ async function build(state, fresh, trigger) {
     state.signal.throwIfAborted()
     // `all` keeps the full lineage; `active` recomputes it without archived sessions
     const all = layOutFamily(members)
-    const active = await layOutVisible(members)
+    const active = await layOutVisible(members, prefixLength, state.signal)
     validate('all', all, problems)
     if (active !== undefined) validate('visible', active, problems)
     families.push({
