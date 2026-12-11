@@ -56,8 +56,24 @@ try {
   const host = await import(moduleUrl)
   instance = mount(host)
   if (process.argv[3] !== '--snapshot') {
-    assert.deepEqual(await instance.request('lineage-summary'), {})
-    assert.deepEqual(readdirSync(home).sort(), ['sessions', 'storages'])
+    const cold = await instance.request('lineage-summary')
+    assert.deepEqual(cold, {
+      [base]: { archived: false, members: 3, activeMembers: 2 },
+      [hidden]: { archived: true, members: 3, activeMembers: 2 },
+      [leaf]: { archived: false, members: 3, activeMembers: 2 },
+      [other]: { archived: false, members: 1, activeMembers: 1 },
+    })
+    const newId = 'session-new'
+    const fork = log(newId, 1005, [])
+    assert.equal((await instance.request('lineage-summary'))[newId], undefined, 'the header-only log is not in the graph yet')
+    appendFileSync(fork, Buffer.concat([frame(main), frame(follow), frame(seed)]))
+    assert.deepEqual((await instance.request('lineage-summary'))[base], { archived: false, members: 4, activeMembers: 3 })
+    writeFileSync(archive, JSON.stringify({ global: { archivedSessionIds: [hidden, newId] } }))
+    assert.deepEqual((await instance.request('lineage-summary'))[base], { archived: false, members: 4, activeMembers: 2 })
+    rmSync(fork)
+    writeFileSync(archive, JSON.stringify({ global: { archivedSessionIds: [hidden] } }))
+    assert.deepEqual(await instance.request('lineage-summary'), cold)
+    assert.deepEqual(readdirSync(home).sort(), ['sessions', 'storages'], 'summary never builds a full graph or writes its cache')
   }
   const initial = await instance.request('lineage-rebuild')
   if (process.argv[3] === '--snapshot') {
@@ -132,5 +148,5 @@ try {
   }
 } finally {
   instance?.dispose()
-  rmSync(home, { recursive: true, force: true })
+  rmSync(home, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
 }

@@ -270,7 +270,7 @@ function quickEvent(line) {
   return { type, seq, time: value }
 }
 /** Fold complete JSONL records and leave a torn compressed tail for the next read. */
-async function ingest(file, record, from, size, onHeader, signal) {
+async function ingest(file, from, size, onHeader, onEvent, signal) {
   let consumed = from
   let pending = ''
   let endsOnLine = true
@@ -279,8 +279,8 @@ async function ingest(file, record, from, size, onHeader, signal) {
   const handleLine = (line, complete = true) => {
     if (line.length === 0) return
     const quick = complete ? quickEvent(line) : undefined
-    if (quick !== undefined && quick.type !== 'session/title') {
-      pushEvent(record, quick.type, quick.time, quick.seq, line)
+    if (quick !== undefined && quick.type !== HEADER_EVENT && quick.type !== 'session/title') {
+      stopped = onEvent(quick, line) === 'stop'
       return
     }
     if (line.trim() === '') return
@@ -295,12 +295,7 @@ async function ingest(file, record, from, size, onHeader, signal) {
       if (onHeader(parsed) === 'stop') stopped = true
       return
     }
-    if (typeof parsed.time !== 'number') return
-    const record_ = parsed
-    pushEvent(record, String(record_.type), record_.time, typeof record_.seq === 'number' ? record_.seq : 0, line)
-    if (record_.type === 'session/title' && typeof record_.data?.title === 'string' && record_.data.title !== '') {
-      record.title = record_.data.title
-    }
+    if (typeof parsed.time === 'number') stopped = onEvent(parsed, line) === 'stop'
   }
 
   const handleText = (text) => {
@@ -352,7 +347,13 @@ async function readSession(file, known, signal) {
       if (parsed.origin === SUBAGENT_ORIGIN) return 'stop'
     }
 
-    const { consumed, resumable } = await ingest(handle, record, resumed ? known.bytesConsumed : 0, stamp.size, header, signal)
+    const append = (event, line) => {
+      pushEvent(record, String(event.type), event.time, typeof event.seq === 'number' ? event.seq : 0, line)
+      if (event.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title !== '') {
+        record.title = event.data.title
+      }
+    }
+    const { consumed, resumable } = await ingest(handle, resumed ? known.bytesConsumed : 0, stamp.size, header, append, signal)
     const metadata = { mtimeMs: stamp.mtimeMs, size: stamp.size, identity }
     if (record.origin === SUBAGENT_ORIGIN || record.id === undefined || record.count === 0) return { ...metadata, rejected: true }
     const archivedKey = record.id.replace(/^session-/, '')
@@ -387,7 +388,6 @@ const CACHE_ROOT = process.env.DSH_FORK_GRAPH_CACHE
   ?? join(HOME, 'storages', 'fork-graph-cache-' + HOST_TAG + '.json')
 // the version is part of the directory name, so an upgrade never reuses stale entries
 const CACHE_DIR = CACHE_ROOT.replace(/\.json$/i, '') + '-v' + CACHE_VERSION + '.d'
-const SUMMARY_FILE = join(CACHE_DIR, 'summary.json')
 /** Rewriting the cache on every refresh would cost more than it saves. */
 const CACHE_WRITE_INTERVAL_MS = 5 * 60 * 1000
 
@@ -1177,11 +1177,80 @@ async function build(state, fresh, trigger) {
 
 // ---------------------------------------------------------------- serving
 
-function graphSummary({ index, families }) {
-  return Object.fromEntries(Object.entries(index).map(([id, entry]) => {
-    const { all, active } = families[entry.family]
-    return [id, { archived: entry.archived, members: all.members, activeMembers: active?.members ?? 0 }]
-  }))
+/** Family membership uses the first event. Counts only need that fingerprint and the session ID. */
+async function readSummarySession(file, signal) {
+  const handle = await open(file, 'r')
+  try {
+    const stamp = await handle.stat()
+    const record = { size: stamp.size, mtimeMs: stamp.mtimeMs, identity: identityOf(stamp), count: 0, fpLow: [], fpHigh: [] }
+    let subagent = false
+    await ingest(handle, 0, stamp.size, (header) => {
+      if (record.id !== undefined) return
+      record.id = String(header.id ?? '')
+      subagent = header.origin === SUBAGENT_ORIGIN
+      if (subagent || record.count > 0) return 'stop'
+    }, (_event, line) => {
+      if (record.count === 0) fingerprintInto(line, record, record.count++)
+      if (record.id !== undefined) return 'stop'
+    }, signal)
+    record.rejected = subagent || record.id === undefined || record.count === 0
+    return record
+  } finally {
+    await handle.close()
+  }
+}
+
+async function summaryRecord(state, file, complete) {
+  const { signal } = state
+  signal.throwIfAborted()
+  const previous = state.summary.records.get(file)
+  const stamp = await safeStat(file)
+  if (stamp === undefined) return complete ? undefined : previous
+  if (previous !== undefined && matchesStamp(previous, stamp)) return previous
+
+  const full = state.memoryCache.get(file) ?? (previous === undefined ? await readCache(file, stamp, signal) : undefined)
+  if (full !== undefined && matchesStamp(full, stamp)) {
+    // Hold just the first fingerprint, so the summary never retains the full log arrays.
+    const { id, size, mtimeMs, identity, rejected } = full
+    return { id, size, mtimeMs, identity, rejected, count: rejected ? 0 : 1,
+      fpLow: [full.fpLow?.[0]], fpHigh: [full.fpHigh?.[0]] }
+  }
+  try {
+    return await readSummarySession(file, signal)
+  } catch (error) {
+    signal.throwIfAborted()
+    if (!['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
+    return previous
+  }
+}
+
+const SUMMARY_READ_BATCH = 8
+
+async function buildSummary(state) {
+  const { summary, signal } = state
+  const { files, complete } = await sessionFiles(summary, true)
+  const archived = await archivedIds()
+  const records = []
+  const live = new Map()
+  for (let start = 0; start < files.length; start += SUMMARY_READ_BATCH) {
+    const batch = files.slice(start, start + SUMMARY_READ_BATCH)
+    const found = await Promise.all(batch.map((file) => summaryRecord(state, file, complete)))
+    for (const [index, record] of found.entries()) {
+      if (record === undefined) continue
+      live.set(batch[index], record)
+      if (!record.rejected) records.push(record)
+    }
+  }
+  signal.throwIfAborted()
+  summary.records = live
+
+  const result = Object.create(null)
+  for (const family of groupFamilies(records)) {
+    const flags = family.map(({ id }) => archived.has(id.replace(/^session-/, '')))
+    const activeMembers = flags.filter((flag) => !flag).length
+    family.forEach(({ id }, index) => { result[id] = { archived: flags[index], members: family.length, activeMembers } })
+  }
+  return result
 }
 
 const jsonResponse = (body) => new Response(body || '{}', {
@@ -1196,18 +1265,6 @@ function requestBuild(state, fresh, trigger) {
     .then(async ({ payload, stats }) => {
       state.signal.throwIfAborted()
       state.latest = JSON.stringify(payload)
-      const summary = JSON.stringify(graphSummary(payload))
-      state.summary = summary
-      if (summary !== state.savedSummary) {
-        try {
-          await mkdir(CACHE_DIR, { recursive: true })
-          await writeAtomically(SUMMARY_FILE, summary, state.signal)
-          state.savedSummary = summary
-        } catch {
-          // The title-bar summary can still be served from memory.
-        }
-      }
-      state.signal.throwIfAborted()
       await recordDiagnostics(state, stats)
       return state.latest
     })
@@ -1221,7 +1278,8 @@ function requestBuild(state, fresh, trigger) {
 
 function mount(ctx) {
   const controller = new AbortController()
-  const state = { signal: controller.signal, memoryCache: new Map(), dirtyFiles: new Set(), recentStats: [], latest: '', lastCacheWrite: 0 }
+  const summary = { records: new Map(), pending: undefined }
+  const state = { signal: controller.signal, memoryCache: new Map(), dirtyFiles: new Set(), recentStats: [], latest: '', lastCacheWrite: 0, summary }
   const disposers = []
   let registered = false
   let registrationTimer
@@ -1232,17 +1290,13 @@ function mount(ctx) {
   }
 
   const answerSummary = async () => {
-    if (state.summary === undefined) {
-      try {
-        const saved = await readFile(SUMMARY_FILE, { encoding: 'utf8', signal: state.signal })
-        state.signal.throwIfAborted()
-        state.savedSummary ??= JSON.stringify(JSON.parse(saved))
-        state.summary ??= state.savedSummary
-      } catch {
-        state.summary ??= '{}'
-      }
+    summary.pending ??= buildSummary(state).finally(() => { summary.pending = undefined })
+    try {
+      return jsonResponse(JSON.stringify(await summary.pending))
+    } catch (error) {
+      if (!state.signal.aborted) console.error('[dsh-fork-graph] summary scan failed:', error)
+      return new Response(null, { status: 503 })
     }
-    return jsonResponse(state.summary)
   }
 
   /** Claim one exact route once the web carrier exists (it composes after plugins). */
@@ -1277,7 +1331,8 @@ function mount(ctx) {
     state.dirtyFiles.clear()
     state.fileList = undefined
     state.latest = ''
-    state.summary = undefined
+    summary.records.clear()
+    summary.fileList = undefined
     clearInterval(registrationTimer)
     for (const dispose of disposers) {
       if (typeof dispose === 'function') dispose()

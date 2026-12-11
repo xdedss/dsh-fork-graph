@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session fork graph",
+    "description": "Select the branch icon in the conversation header to see how the current session is related to other sessions. Jump to a session, fork from a specific point, or show archived branches. The graph is built from local session logs."
+  }
+}

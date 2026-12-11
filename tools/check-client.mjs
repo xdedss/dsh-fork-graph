@@ -2,14 +2,18 @@ import assert from 'node:assert/strict'
 import { createClientHarness } from './client-harness.mjs'
 
 let archived = []
+let sessions = { ids: ['root'], byId: { root: { title: 'Initial' } } }
+const workspace = () => ({ archivedSessionIds: archived })
 let selectStatus
 const statuses = new Map([['root', { running: true }]])
 const client = createClientHarness({ props: {
   useSessionStatus: (selector) => { selectStatus = selector; return selector(statuses) },
+  useSessions: (selector) => selector(sessions),
+  useWorkspaces: (selector) => selector(workspace()),
 }, services: {
-  sessions: { list: { getSnapshot: () => ({ ids: ['root'], byId: { root: { title: 'Initial' } } }) } },
+  sessions: { list: { getSnapshot: () => sessions } },
   uiWorkspace: {
-    archiveSession: async (id) => { archived = [id] },
+    archiveSession: async (id) => { archived = [...archived, id] },
     workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: archived }) } },
   },
 } })
@@ -24,9 +28,48 @@ try {
   assert.deepEqual(client.requests.map(route), ['lineage-summary.json'])
   assert.ok(client.find(({ props }) => props.className === 'dfg__trigger'))
   assert.equal(client.find(({ props }) => props.role === 'dialog'), undefined)
-  client.requests[0].resolve({})
-  await client.advance(180_000)
-  assert.equal(client.requests.length, 1)
+  const title = () => client.find(({ props }) => props.className === 'dfg__trigger')?.props['aria-label']
+  const summary = (members = 1, activeMembers = members) => ({ root: { archived: false, members, activeMembers } })
+  const summaries = () => requestsFor('lineage-summary')
+  client.requests[0].resolve(summary())
+  await client.flush()
+  assert.match(title(), /1 conversations/)
+
+  sessions = { ids: ['root'], byId: { root: { title: 'Renamed' } } }
+  client.update({})
+  await client.flush()
+  assert.equal(summaries().length, 1, 'a title edit does not change the count')
+
+  sessions = { ids: ['root', 'fork'], byId: { root: sessions.byId.root, fork: { blank: true } } }
+  client.update({})
+  await client.flush()
+  assert.equal(summaries().length, 1)
+  sessions = { ...sessions, byId: { ...sessions.byId, fork: { title: 'Fork' } } }
+  client.update({})
+  await client.flush()
+  assert.equal(summaries().length, 2)
+  summaries().at(-1).resolve(summary())
+  await client.advance(700)
+  assert.equal(summaries().length, 3, 'a fork whose log is still being written is retried')
+  summaries().at(-1).resolve({ ...summary(2), fork: { archived: false, members: 2, activeMembers: 2 } })
+  await client.flush()
+  assert.match(title(), /2 conversations/)
+
+  archived = ['fork']
+  client.update({})
+  await client.flush()
+  assert.equal(summaries().length, 4)
+  summaries().at(-1).resolve({ ...summary(2), fork: { archived: false, members: 2, activeMembers: 2 } })
+  await client.advance(700)
+  assert.equal(summaries().length, 5, 'a delayed archive write is retried')
+  const afterArchive = { ...summary(2, 1), fork: { archived: true, members: 2, activeMembers: 1 } }
+  summaries().at(-1).resolve(afterArchive)
+  await client.flush()
+  assert.match(title(), /1 conversations/)
+  await client.advance(30_000)
+  assert.equal(summaries().length, 6)
+  summaries().at(-1).resolve(afterArchive)
+  assert.equal(rebuilds().length, 0, 'closed panel never requests a full rebuild')
 
   client.click('dfg__trigger')
   await client.flush()
@@ -97,20 +140,131 @@ try {
 } finally {
   client.unmount()
 }
+let visibleIds = ['root', 'other']
+let archivedIds = []
+const switching = createClientHarness({ props: {
+  useSessions: (select) => select({ ids: visibleIds, byId: { 'child-agent': { origin: 'subagent' } } }),
+  useWorkspaces: (select) => select({ archivedSessionIds: archivedIds }),
+} })
+const countLabel = () => switching.find(({ props }) => props.className === 'dfg__trigger').props['aria-label']
+const count = (members, activeMembers = members) => ({ archived: false, members, activeMembers })
+const originalCounts = { root: count(3), other: count(2) }
+try {
+  const first = switching.requests[0]
+  switching.remount('other')
+  assert.equal(first.signal.aborted, false)
+  assert.deepEqual(switching.requests.map(route), ['lineage-summary.json'])
+  first.resolve(originalCounts)
+  await switching.flush()
+  assert.match(countLabel(), /2 conversations/)
+
+  switching.remount('root')
+  assert.match(countLabel(), /3 conversations/, 'a remounted header uses the last page snapshot on its first render')
+  switching.update({ sessionId: 'other' })
+  await switching.flush()
+  assert.match(countLabel(), /2 conversations/)
+  assert.equal(switching.requests.length, 1, 'ordinary navigation issues no request')
+  visibleIds = [...visibleIds, 'child-agent']
+  switching.update({})
+  await switching.flush()
+  assert.equal(switching.requests.length, 1, 'a subagent cannot change the graph count')
+
+  await switching.advance(29_999)
+  assert.equal(switching.requests.length, 1)
+  await switching.advance(1)
+  assert.equal(switching.requests.length, 2, 'navigation leaves the shared fallback deadline intact')
+  visibleIds = [...visibleIds, 'new-fork']
+  switching.update({})
+  await switching.flush()
+  assert.equal(switching.requests.length, 2, 'a fork arriving during a scan joins the in-flight request')
+  switching.requests.at(-1).resolve(originalCounts)
+  await switching.advance(700)
+  assert.equal(switching.requests.length, 3, 'an older in-flight result must not lose a late fork')
+  switching.requests.at(-1).resolve({ root: count(4), other: count(2), 'new-fork': count(4) })
+  await switching.flush()
+  switching.remount('new-fork')
+  assert.match(countLabel(), /4 conversations/)
+  assert.equal(switching.requests.length, 3)
+
+  archivedIds = ['new-fork']
+  switching.update({})
+  await switching.flush()
+  assert.equal(switching.requests.length, 4, 'a real archive invalidates the cached count')
+  const stalled = switching.requests.at(-1)
+  switching.remount('root')
+  await switching.advance(60_700)
+  assert.equal(stalled.signal.aborted, true, 'a stalled request cannot block the shared refresher')
+  assert.equal(switching.requests.length, 5)
+  const retry = switching.requests.at(-1)
+  switching.unmount()
+  assert.equal(retry.signal.aborted, true)
+  assert.equal(switching.timers.size, 0)
+  console.log('SWITCH CHECK OK — remount reuse, one polling deadline and topology updates')
+} finally {
+  switching.unmount()
+}
+
+let nativeList
+const startup = createClientHarness({ props: { useSessions: (select) => select(nativeList) } })
+try {
+  startup.requests[0].resolve({})
+  await startup.flush()
+  nativeList = { ids: ['root'], byId: { root: {} } }
+  startup.update({})
+  await startup.flush()
+  assert.equal(startup.requests.length, 2, 'native list hydration can recover a missing initial count')
+  startup.requests.at(-1).resolve({ root: count(1) })
+  await startup.flush()
+  assert.match(startup.find(({ props }) => props.className === 'dfg__trigger').props['aria-label'], /1 conversations/)
+} finally {
+  startup.unmount()
+}
+
+let raceArchive = []
+const archiveRace = createClientHarness({ props: {
+  useSessions: (select) => select({ ids: ['root', 'child'], byId: {} }),
+  useWorkspaces: (select) => select({ archivedSessionIds: raceArchive }),
+} })
+try {
+  const initial = archiveRace.requests[0]
+  archiveRace.click('dfg__trigger')
+  await archiveRace.flush()
+  const oldGraph = archiveRace.requests.at(-1)
+  raceArchive = ['child']
+  archiveRace.update({})
+  await archiveRace.flush()
+  initial.resolve({ root: count(2, 1), child: { ...count(2, 1), archived: true } })
+  await archiveRace.flush()
+  const two = { ...layout, members: 2 }
+  oldGraph.resolve({ families: [{ all: two, active: two }], index: { ...graph.index, child: graph.index.root } })
+  await archiveRace.flush()
+  archiveRace.click('dfg__trigger')
+  await archiveRace.flush()
+  assert.match(archiveRace.find(({ props }) => props.className === 'dfg__trigger').props['aria-label'], /1 conversations/,
+    'a later request using an older graph must preserve the confirmed archive count')
+  assert.equal(archiveRace.requests.length, 2)
+} finally {
+  archiveRace.unmount()
+}
+
 const opened = []
 const feedback = createClientHarness({ sessionId: 'missing', services: {
   uiWorkspace: { openSession: (id) => opened.push(id) },
 } })
 const statusText = () => feedback.find(({ props }) => props.role === 'status')?.props.children
 try {
-  feedback.requests.at(-1).resolve({})
+  const olderSummary = feedback.requests.at(-1)
   feedback.click('dfg__trigger')
   await feedback.flush()
   feedback.requests.at(-1).resolve(graph)
   await feedback.flush()
   assert.equal(statusText(), 'No fork data for this session')
+  olderSummary.resolve({ missing: count(99) })
+  await feedback.flush()
   feedback.click('dfg__trigger')
   await feedback.flush()
+  assert.equal(feedback.find(({ props }) => props.className === 'dfg__trigger').props['aria-label'], 'Session fork graph',
+    'an older summary cannot overwrite counts from a newer full graph')
   feedback.click('dfg__trigger')
   await feedback.flush()
   assert.equal(statusText(), 'Building fork graph…', 'unrelated cached data does not imply a missing tree during loading')

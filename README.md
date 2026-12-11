@@ -56,11 +56,13 @@ refresh trigger and the full build pipeline.
 
 ## Refresh and memory
 
-The title bar reads the most recently built summary. On a fresh install the icon appears before the
-first family count is available. Opening the panel requests the full layout. Automatic graph
-refresh runs while the panel is open and the page is visible. Renames, forks and archive changes
-share requests and retry until the expected change appears. A missing log is evicted after a
-successful directory scan, and only changed cache entries are written.
+The page loads family counts once and reuses them when switching conversations. The title bar
+refreshes the shared summary when sessions are added, removed, archived or restored. The summary
+uses the first event of each session and
+reuses existing parse records when available. While the panel is closed, a 30-second check catches
+changes that the client stores did not report. Opening the panel requests the full layout. Full
+graph refresh runs while the panel is open and the page is visible. A missing log is evicted after
+a successful directory scan, and only changed graph cache entries are written.
 
 
 ## Install
@@ -122,8 +124,8 @@ these files.
 - Lineage is derived from the session log layout (`$DSH_HOME/sessions/*/*/session*.jsonl.zstd`) and
   the archive set (`$DSH_HOME/storages/workspace.json`); a DSH release that changes either needs a
   follow-up.
-- The first panel opening may take time on a large store with an empty cache. DSH startup serves
-  the cached summary when available.
+- The first panel opening may take time on a large store with an empty cache. The title-bar
+  count loads independently.
 - Fork points and the `root` row are not clickable; they have no conversation of their own.
 - The lane palette is fixed so branches keep their colour across themes.
 

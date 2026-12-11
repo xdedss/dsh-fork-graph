@@ -167,6 +167,15 @@ export function createClientHarness({ sessionId = 'root', props = {}, services =
     }
     now = end
   }
+  function detach() {
+    mounted = false
+    tree = null
+    for (const ref of refs.keys()) ref.current = null
+    refs.clear()
+    for (const slot of hooks) if (typeof slot.cleanup === 'function') slot.cleanup()
+    hooks.length = 0
+  }
+
   const find = (predicate) => [...elements(tree)].find(predicate)
   render()
   return {
@@ -177,12 +186,17 @@ export function createClientHarness({ sessionId = 'root', props = {}, services =
       if (typeof node?.props.onClick !== 'function') throw new Error(`No click handler for ${className}`)
       return node.props.onClick({ preventDefault() {}, stopPropagation() {}, ...init })
     },
+    remount(nextSessionId) {
+      detach()
+      sessionId = nextSessionId
+      if (Object.hasOwn(props, 'sessionId')) props = { ...props, sessionId }
+      mounted = true
+      dirty = true
+      render()
+    },
     unmount() {
       if (!mounted) return
-      mounted = false
-      tree = null
-      for (const ref of refs.keys()) ref.current = null
-      for (const slot of hooks) if (typeof slot.cleanup === 'function') slot.cleanup()
+      detach()
       for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose()
     },
   }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-fork-graph",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Git-style fork graph of the current conversation's session tree, in the DeepSeek Harness conversation header.",
   "keywords": [
     "deepseek",
@@ -19,6 +19,8 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
     "./assets/*": "./lib/assets/*",
     "./package.json": "./package.json"
   },
@@ -35,6 +37,8 @@
     "session-log.js",
     "client.js",
     "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
     "README.md",
     "README.zh.md",
     "docs",

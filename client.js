@@ -33,6 +33,7 @@ window.__ModuleLoader__.load({
     const ROUTE_SUMMARY = '/plugins/dsh-fork-graph/lineage-summary.json'
     const ROUTE_REBUILD = '/plugins/dsh-fork-graph/lineage-rebuild.json'
     const POLL_MS = 30000
+    const SUMMARY_TIMEOUT_MS = 60000
     /** How often an action retries the rebuild while the graph still looks unchanged. */
     const RETRY_MS = 700
     const RETRY_LIMIT = 8
@@ -205,6 +206,7 @@ window.__ModuleLoader__.load({
       }
       if (rebuilding !== undefined || retryTimer !== undefined) return
       const controller = new AbortController()
+      const version = ++summaryVersion
       rebuilding = controller
       // Only charge an attempt to changes that existed when this request started.
       for (const change of expectedChanges.values()) change.attempts += 1
@@ -213,6 +215,10 @@ window.__ModuleLoader__.load({
           if (rebuilding !== controller) return
           if (!Array.isArray(data?.families) || data.index === undefined) throw new Error('Missing lineage data')
           latestGraph = data
+          const summary = Object.fromEntries(Object.keys(data.index).map((id) => [id, summaryOf(data, id)]))
+          if (graphCountsMatchObserved(summary) && publishSummary(summary, version)) {
+            scheduleSummary(Date.now() + (countChanges.size > 0 ? RETRY_MS : POLL_MS))
+          }
           for (const [key, change] of expectedChanges) {
             if (changeSeen(data, change)) expectedChanges.delete(key)
           }
@@ -273,7 +279,7 @@ window.__ModuleLoader__.load({
     function sessionMetadata(sessions, archived) {
       if (!Array.isArray(sessions?.ids)) return undefined
       const archivedIds = new Set(Array.from(archived ?? [], (id) => String(id).replace(/^session-/, '')))
-      return new Map(sessions.ids.map((id) => {
+      return new Map(sessions.ids.filter((id) => sessions.byId?.[id]?.origin !== 'subagent').map((id) => {
         const row = sessions.byId?.[id]
         return [id, {
           title: row?.title ?? row?.displayTitle,
@@ -296,6 +302,153 @@ window.__ModuleLoader__.load({
         if (!before.blank && !next.has(id)) changes.push({ id, kind: 'present', value: false })
       }
       return changes
+    }
+
+    // Primitive selector results stay equal across title, activity and list-order updates.
+    const indexedSessions = (state) => Array.isArray(state?.ids)
+      ? state.ids.filter((id) => {
+        const session = state.byId?.[id]
+        return session?.blank !== true && session?.origin !== 'subagent'
+      }).sort().join('\0') : undefined
+    const archivedSessions = (state) => Array.isArray(state?.archivedSessionIds)
+      ? state.archivedSessionIds.map((id) => String(id).replace(/^session-/, '')).sort().join('\0') : undefined
+    const splitIds = (signature) => new Set(signature ? signature.split('\0') : [])
+
+    function trackCountChanges(pending, kind, before, after) {
+      if (before === undefined || after === undefined || before === after) return
+      const previous = splitIds(before)
+      const next = splitIds(after)
+      for (const id of new Set([...previous, ...next])) {
+        if (previous.has(id) !== next.has(id)) pending.set(kind + ':' + id, { kind, id, value: next.has(id), attempts: 0 })
+      }
+    }
+
+    function countChangeSeen(summary, { kind, id, value }) {
+      if (kind === 'present') return Object.hasOwn(summary, id) === value
+      const entry = summary['session-' + id] ?? summary[id]
+      return entry === undefined || entry.archived === value
+    }
+
+    // The title-bar slot can remount on navigation. Keep its last snapshot and work in the page.
+    let latestSummary
+    let summaryVersion = 0
+    let publishedSummaryVersion = 0
+    let summaryRequest
+    let summaryTimer
+    let summaryDue = 0
+    let summaryFailures = 0
+    let observedSessionIds
+    let observedArchiveIds
+    const summaryListeners = new Set()
+    const countChanges = new Map()
+
+    // Full builds can join work that sampled the logs before this page's newer summary.
+    function graphCountsMatchObserved(data) {
+      if ([...countChanges.values()].some((change) => !countChangeSeen(data, change))) return false
+      if (observedArchiveIds !== undefined) {
+        const archived = splitIds(observedArchiveIds)
+        for (const [id, entry] of Object.entries(data)) {
+          if (entry?.archived !== archived.has(id.replace(/^session-/, ''))) return false
+        }
+      }
+      if (latestSummary !== undefined && observedSessionIds !== undefined) {
+        const indexed = splitIds(observedSessionIds)
+        if (Object.keys(latestSummary).some((id) => indexed.has(id) && !Object.hasOwn(data, id))) return false
+        if (Object.keys(data).some((id) => !indexed.has(id) && !Object.hasOwn(latestSummary, id))) return false
+      }
+      return true
+    }
+
+    function publishSummary(data, version) {
+      if (version < publishedSummaryVersion) return false
+      publishedSummaryVersion = version
+      latestSummary = data
+      summaryFailures = 0
+      for (const [key, change] of countChanges) {
+        if (countChangeSeen(data, change)) countChanges.delete(key)
+      }
+      for (const listener of summaryListeners) listener(data)
+      return true
+    }
+
+    function scheduleSummary(at = summaryDue) {
+      summaryDue = at
+      if (summaryRequest !== undefined) return
+      clearTimeout(summaryTimer)
+      if (summaryListeners.size === 0) return
+      const delay = at - Date.now()
+      if (delay > 0) summaryTimer = setTimeout(refreshSummary, delay)
+      else void refreshSummary()
+    }
+
+    async function refreshSummary() {
+      if (summaryListeners.size === 0 || summaryRequest !== undefined) return
+      const controller = new AbortController()
+      const version = ++summaryVersion
+      summaryRequest = controller
+      summaryTimer = setTimeout(() => controller.abort(), SUMMARY_TIMEOUT_MS)
+      for (const change of countChanges.values()) change.attempts += 1
+      try {
+        const data = await readJson(ROUTE_SUMMARY, controller.signal)
+        if (data === null || typeof data !== 'object' || Array.isArray(data)) throw new Error('Missing summary data')
+        if (summaryRequest === controller) publishSummary(data, version)
+      } catch {
+        if (summaryRequest === controller && version >= publishedSummaryVersion) summaryFailures += 1
+      } finally {
+        if (summaryRequest === controller) {
+          summaryRequest = undefined
+          for (const [key, change] of countChanges) {
+            if (change.attempts >= RETRY_LIMIT) countChanges.delete(key)
+          }
+          const retry = countChanges.size > 0 || (summaryFailures > 0 && summaryFailures < RETRY_LIMIT)
+          if (!retry) summaryFailures = 0
+          scheduleSummary(Date.now() + (retry ? RETRY_MS : POLL_MS))
+        }
+      }
+    }
+
+    function observeCounts(sessionIds, archivedIds, sessionId) {
+      const sessionsReady = observedSessionIds === undefined && sessionIds !== undefined
+      const changed = (sessionIds !== undefined && observedSessionIds !== undefined && sessionIds !== observedSessionIds)
+        || (archivedIds !== undefined && observedArchiveIds !== undefined && archivedIds !== observedArchiveIds)
+      trackCountChanges(countChanges, 'present', observedSessionIds, sessionIds)
+      trackCountChanges(countChanges, 'archive', observedArchiveIds, archivedIds)
+      observedSessionIds = sessionIds ?? observedSessionIds
+      observedArchiveIds = archivedIds ?? observedArchiveIds
+      // The native list may first become available after the initial summary.
+      const missingAtStartup = (latestSummary === undefined || sessionsReady) && latestSummary?.[sessionId] === undefined
+        && splitIds(sessionIds).has(sessionId)
+      if (missingAtStartup) {
+        const key = 'present:' + sessionId
+        if (!countChanges.has(key)) countChanges.set(key, { kind: 'present', id: sessionId, value: true, attempts: 0 })
+      }
+      if (changed || (sessionsReady && missingAtStartup)) scheduleSummary(0)
+    }
+
+    function subscribeSummary(listener) {
+      summaryListeners.add(listener)
+      listener(latestSummary)
+      scheduleSummary()
+      return () => {
+        summaryListeners.delete(listener)
+        // A switch must be able to join an in-flight request from the previous header.
+        if (summaryListeners.size === 0 && summaryRequest === undefined) clearTimeout(summaryTimer)
+      }
+    }
+
+    function disposeSummary() {
+      clearTimeout(summaryTimer)
+      const request = summaryRequest
+      summaryRequest = undefined
+      request?.abort()
+      summaryListeners.clear()
+      countChanges.clear()
+      publishedSummaryVersion = ++summaryVersion
+      latestSummary = undefined
+      summaryDue = 0
+      summaryFailures = 0
+      observedSessionIds = undefined
+      observedArchiveIds = undefined
     }
 
     function summaryOf(data, id) {
@@ -499,7 +652,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       /** Row index under the pointer, so the highlight spans the rail too. */
       const [hovered, setHovered] = useState(undefined)
-      const [summary, setSummary] = useState(undefined)
+      const [summary, setSummary] = useState(latestSummary)
       const [pageVisible, setPageVisible] = useState(() => !document.hidden)
       const hasSession = typeof sessionId === 'string' && sessionId !== ''
       const refreshGraph = hasSession && openPanel && pageVisible !== false
@@ -508,23 +661,25 @@ window.__ModuleLoader__.load({
       const triggerRef = useRef(undefined)
       const panelRef = useRef(undefined)
       const renameGuard = useRef(undefined)
+      const sessionIds = hookOf(props, 'useSessions')(indexedSessions)
+      const archivedIds = hookOf(props, 'useWorkspaces')(archivedSessions)
+      const observeCount = hasSession && pageVisible !== false
 
       useEffect(() => {
-        if (!hasSession || openPanel) return undefined
-        const controller = new AbortController()
-        readJson(ROUTE_SUMMARY, controller.signal).then((next) => {
-          if (!controller.signal.aborted) setSummary(next)
-        }, () => {})
-        return () => controller.abort()
-      }, [hasSession, openPanel, sessionId])
+        if (observeCount) observeCounts(sessionIds, archivedIds, sessionId)
+      }, [observeCount, sessionIds, archivedIds, sessionId])
 
       useEffect(() => {
-        if (!openPanel) return undefined
+        if (observeCount && !openPanel) return subscribeSummary(setSummary)
+      }, [observeCount, openPanel])
+
+      useEffect(() => {
+        if (!hasSession) return undefined
         const updateVisibility = () => setPageVisible(!document.hidden)
         updateVisibility()
         document.addEventListener('visibilitychange', updateVisibility)
         return () => document.removeEventListener('visibilitychange', updateVisibility)
-      }, [openPanel])
+      }, [hasSession])
 
       useEffect(() => {
         if (!refreshGraph) return undefined
@@ -532,10 +687,7 @@ window.__ModuleLoader__.load({
         return subscribeGraph((next, cached) => {
           if (next !== undefined) {
             setData(next)
-            if (!cached) {
-              const hint = summaryOf(next, sessionId)
-              if (hint !== undefined) setSummary((previous) => ({ ...previous, [sessionId]: hint }))
-            }
+            setSummary(latestSummary)
           }
           if (!cached) setResult({ sessionId, failed: next === undefined })
         }, sessionId)
@@ -783,7 +935,7 @@ window.__ModuleLoader__.load({
       const hint = summary?.[sessionId]
       const summaryCount = hint === undefined ? undefined
         : (hint.archived || showArchived ? hint.members : hint.activeMembers)
-      const members = openPanel ? picked?.layout.members ?? summaryCount : summaryCount ?? picked?.layout.members
+      const members = openPanel || summary === undefined ? picked?.layout.members ?? summaryCount : summaryCount
       const shell = (panel) => h('div', { ref: rootRef, className: 'dfg' },
         h('button', {
           ref: triggerRef,
@@ -996,6 +1148,7 @@ window.__ModuleLoader__.load({
         console.warn('[dsh-fork-graph] locale binding failed:', error)
       }
       ctx.effect(() => installStyles(), 'dsh-fork-graph: stylesheet')
+      ctx.effect(() => disposeSummary, 'dsh-fork-graph: title-bar summary')
       const open = makeOpen(ctx)
       const actions = makeActions(ctx, open)
       /** Read the two client stores lazily: they may compose after this plugin. */
