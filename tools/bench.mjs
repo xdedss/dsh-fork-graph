@@ -72,8 +72,7 @@ for (let index = 0; index < count; index += 1) {
 }
 
 process.env.DSH_HOME = home
-process.env.DSH_FORK_GRAPH_CACHE = join(HERE, '..', 'lib', 'assets', 'bench-cache.json')
-rmSync(process.env.DSH_FORK_GRAPH_CACHE, { force: true })
+process.env.DSH_FORK_GRAPH_CACHE = join(home, 'cache.json')
 
 const { performance } = await import('node:perf_hooks')
 const host = await import(new URL('../index.js', import.meta.url).href)

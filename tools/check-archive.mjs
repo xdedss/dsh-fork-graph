@@ -69,8 +69,7 @@ for (const [index, file] of smallestLogs(2).entries()) {
 }
 
 process.env.DSH_HOME = HOME
-process.env.DSH_FORK_GRAPH_CACHE = join(HERE, '..', 'lib', 'assets', 'archive-cache.json')
-rmSync(process.env.DSH_FORK_GRAPH_CACHE, { force: true })
+process.env.DSH_FORK_GRAPH_CACHE = join(HOME, 'cache.json')
 
 const host = await import(new URL('../index.js', import.meta.url).href)
 const routes = []

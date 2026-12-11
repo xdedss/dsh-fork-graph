@@ -42,8 +42,7 @@ const log = join(target, 'session.v4.jsonl.zstd')
 copyFileSync(source, log)
 
 process.env.DSH_HOME = HOME
-process.env.DSH_FORK_GRAPH_CACHE = join(HERE, '..', 'lib', 'assets', 'append-cache.json')
-rmSync(process.env.DSH_FORK_GRAPH_CACHE, { force: true })
+process.env.DSH_FORK_GRAPH_CACHE = join(HOME, 'cache.json')
 
 const host = await import(new URL('../index.js', import.meta.url).href)
 const routes = []

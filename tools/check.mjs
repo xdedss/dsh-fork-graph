@@ -10,6 +10,8 @@ const check = (name, ok, detail) => {
 }
 
 // ---- host ----
+const diagnostics = process.env.DSH_FORK_GRAPH_DIAGNOSTICS_DIR ?? join(HERE, '..', 'lib', 'assets', 'check-diagnostics.d')
+process.env.DSH_FORK_GRAPH_DIAGNOSTICS_DIR = diagnostics
 const host = await import(new URL('../index.js', import.meta.url).href)
 check('host exports apply', typeof host.apply === 'function')
 check('host exports name', host.name === 'dsh-fork-graph')
@@ -19,7 +21,7 @@ check('host apply returns a disposer', typeof dispose === 'function')
 check('apply does not build on the boot path', Date.now() - started < 100, String(Date.now() - started) + 'ms')
 dispose()
 
-const asset = join(HERE, '..', 'lib', 'assets', 'lineage.json')
+const asset = join(diagnostics, `lineage-${process.pid}.json`)
 let data
 
 // ---- host route ----

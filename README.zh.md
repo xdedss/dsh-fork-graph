@@ -32,27 +32,17 @@ DeepSeek Harness 会话的 git 风格分叉图，内联在会话标题栏。
 
 | 半 | 文件 | 职责 |
 |---|---|---|
-| Host | `index.js` | 读会话日志、算血缘与布局，通过 `/plugins/dsh-fork-graph/lineage.json` 发布 JSON（另有一条强制重建路由） |
-| Client | `client.js` | 只负责绘制发布出来的布局、跳转与动作，不做任何分析 |
+| Host | `index.js` | 读取会话日志，发布标题栏摘要和图布局 |
+| Client | `client.js` | 绘制当前家族，处理会话跳转和动作 |
 
-Host **逐 zstd 帧流式解码**，把每个事件压成定宽数组（类型 id、时间、seq、64 位指纹），既不保留事件内容也不保留解码文本：47.9 MB 的日志峰值只有几十 MB（原先 ~900 MB）。subagent 日志只读第一帧就判定跳过；只是追加过的日志从上次读到的字节继续解析。
+Host 按 **64 KiB 分块**读取日志，逐个解码完整的 zstd 帧。读到 subagent 的会话头后就停止。每条事件只保留类型、时间、序号和指纹等布局所需信息。追加前会检查文件标识和已读取前缀两端的字节，匹配时从最后一个完整帧续读。
 
 解析结果按会话缓存为 `$DSH_HOME/storages/fork-graph-cache-<host>-v2.d/` 下的小二进制文件（每个日志一个，读取时零拷贝）。`<host>` 在有 `DSH_PROFILE` 时就是 profile 名，否则是宿主类型（Electron 桌面应用为 `desktop`，纯 Node 进程为 `cli`）——这样 `desktop` 与 `dsh web` 同时运行也不会互相改写同一个文件。刷新时机与一次构建的完整步骤见 [docs/lifecycle.md](docs/lifecycle.md)。
 
-## 内存与耗时
+## 刷新与内存
 
-实测环境：1.2 GB 日志库（362 个日志：138 个会话 + 224 个 subagent），宿主堆上限 1024 MB。
+标题栏读取上次构建的摘要。首次安装时先显示图标，打开面板后构建图并更新人数。自动刷新只在面板展开且页面可见时进行。重命名、分叉和归档共用刷新请求，并按各自的目标状态重试。成功扫描目录后，已移除日志从缓存淘汰；磁盘只写新增或变更的记录。
 
-| | 修复前 | 修复后 |
-|---|---|---|
-| 冷构建（无缓存） | 97 s，单个 47 MB 日志峰值 ~900 MB RSS / 644 MB 堆 | 95 s，整次构建峰值 **12 MB 堆 / 176 MB RSS** |
-| 带缓存重启 | 0.4 s（仅限小库） | **0.7–2.0 s**，其中缓存读取约 250 ms |
-| 对话持续写入时的重建 | 每 30 s 全量重解析该日志 | 只解析新增的帧 |
-| 重启时事件循环卡顿 | 每个文件数秒、无上限 | 后台 2.3 s 工作，其中一次约 1.1 s |
-| 冷解析时事件循环卡顿 | 单文件最长 9 s | 每次让出前最多工作 40 ms |
-| 47.9 MB 日志、512 MB 堆上限 | **JavaScript heap out of memory** | 同样输入在 **256 MB** 上限内完成，常驻 8 MB |
-
-冷构建仍是 CPU 密集的（要一次性解码约 1.2 GB 文本），因此**不会在启动时开始**：没有缓存时，图在你第一次打开面板时才构建。有缓存时，窗口出现 1.2 秒后在后台重建。
 
 ## 安装
 
@@ -84,6 +74,9 @@ $env:ELECTRON_RUN_AS_NODE='1'
 & $env:DSH_NODE_EXECUTABLE tools\check.mjs          # 路由 + 渲染冒烟测试 + 中英字典对齐
 & $env:DSH_NODE_EXECUTABLE tools\check-archive.mjs  # 归档变更在热重建中生效
 & $env:DSH_NODE_EXECUTABLE tools\check-append.mjs   # 追加帧解析、截断帧忽略
+& $env:DSH_NODE_EXECUTABLE tools\check-host.mjs     # 固定布局、分叉边界与缓存生命周期
+& $env:DSH_NODE_EXECUTABLE tools\check-frames.mjs   # 分块读取、多块帧与截断尾帧
+& $env:DSH_NODE_EXECUTABLE tools\check-client.mjs   # 面板可见性与请求生命周期
 & $env:DSH_NODE_EXECUTABLE tools\timing.mjs         # 启动 / 首图 / 热重建耗时
 & $env:DSH_NODE_EXECUTABLE tools\bench.mjs 2000     # 2000 份合成日志的扩展性测试
 ```
@@ -97,14 +90,16 @@ payload 级别的回归：对同一份输入前后各导出一次再比对。
 & $env:DSH_NODE_EXECUTABLE tools\diff-payload.mjs before.json after.json
 ```
 
-`DSH_FORK_GRAPH_DEBUG=1` 让 Host 打印分阶段耗时；`lib/assets/build-stats.json` 始终记录
-"本进程首图"和最近 10 次构建（含触发来源与耗时）。
+`DSH_FORK_GRAPH_DEBUG=1` 会把分阶段耗时打印到 Host 日志。每个 profile 的缓存目录下，
+`diagnostics/build-stats-<pid>.json` 记录该进程的首图和最近十次构建，
+`diagnostics/lineage-<pid>.json` 保存最新图。诊断区分日志读取、缓存写入、布局耗时与事件数组内存。
+`DSH_FORK_GRAPH_DIAGNOSTICS_DIR` 可以重定向这些文件。
 
 ## 已知限制
 
 - 血缘依赖会话日志的存档结构（`$DSH_HOME/sessions/*/*/session*.jsonl.zstd`）与归档集合
   （`$DSH_HOME/storages/workspace.json`），DSH 改版可能需要跟进。
-- 冷启动（首次安装或日志大量变化）会全量解析一次，后台几秒完成，永远不会占用启动路径。
+- 日志库较大且缓存为空时，首次打开面板需要等待构建。DSH 启动时直接使用现有摘要。
 - 分叉点行与 `root` 行不可点击——它们没有独立会话。
 - 轨道配色固定，保证跨主题时同一分支颜色不变。
 

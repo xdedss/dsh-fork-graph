@@ -35,7 +35,6 @@
     "session-log.js",
     "client.js",
     "cordis.patch.yml",
-    "lib/assets",
     "README.md",
     "README.zh.md",
     "docs",

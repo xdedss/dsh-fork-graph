@@ -39,13 +39,13 @@ exact prefix of its source log. So the plugin has two halves:
 
 | Half | File | Job |
 |---|---|---|
-| Host | `index.js` | reads session logs, computes lineage and layout, publishes JSON on `/plugins/dsh-fork-graph/lineage.json` (plus a rebuild route) |
-| Client | `client.js` | draws the published layout, handles navigation and actions — no analysis |
+| Host | `index.js` | reads session logs and publishes title-bar summaries and graph layouts |
+| Client | `client.js` | draws the current family and handles navigation and session actions |
 
-The Host streams each log **one zstd frame at a time** and reduces it to fixed-width arrays
-(event type id, time, seq, and a 64-bit fingerprint), so neither the payloads nor the decoded text
-are ever retained: a 47.9 MB log peaks at a few dozen MB instead of ~900 MB. A subagent log is
-rejected from its first frame, and a log that only grew is parsed from its last consumed byte.
+The Host reads logs in 64 KiB chunks and decodes complete zstd frames. It stops reading a subagent
+log as soon as it sees the header. Each retained event occupies fixed-width arrays for its type,
+time, sequence number and fingerprint. An append can resume at the last complete frame when the
+file identity and saved prefix samples match.
 
 Parses are cached per session as small binary files under
 `$DSH_HOME/storages/fork-graph-cache-<host>-v2.d/` (one file per log, read with zero-copy views). The
@@ -54,22 +54,14 @@ Parses are cached per session as small binary files under
 the same time without rewriting one file. See [docs/lifecycle.md](docs/lifecycle.md) for every
 refresh trigger and the full build pipeline.
 
-## Memory and cost
+## Refresh and memory
 
-Measured on a 1.2 GB store (362 logs: 138 conversations, 224 subagent logs), host heap limit 1024 MB:
+The title bar reads the most recently built summary. On a fresh install the icon appears before the
+first family count is available. Opening the panel requests the full layout. Automatic graph
+refresh runs while the panel is open and the page is visible. Renames, forks and archive changes
+share requests and retry until the expected change appears. A missing log is evicted after a
+successful directory scan, and only changed cache entries are written.
 
-| | before | after |
-|---|---|---|
-| Cold build (no cache) | 97 s, a single 47 MB log peaked at ~900 MB RSS / 644 MB heap | 95 s, whole build peaks at **12 MB heap / 176 MB RSS** |
-| Restart with the cache | 0.4 s (small store only) | **0.7–2.0 s**, ~250 ms of it cache reads |
-| Rebuild while a conversation streams | full re-parse of the growing log every 30 s | only its new frames |
-| Event-loop stalls, restart | seconds per file, unbounded | 2.3 s of work with one ~1.1 s chunk |
-| Event-loop stalls, cold parse | up to 9 s per file | 40 ms budget per yield |
-| 47.9 MB log at a 512 MB heap cap | **JavaScript heap out of memory** | the same input fits in a **256 MB** cap, 8 MB retained |
-
-The cold build is still CPU-bound (≈1.2 GB of text to decode once), so it is **never started at
-startup**: with no cache the graph is built when the panel is first opened. A warm cache is rebuilt
-in the background 1.2 s after the window appears.
 
 ## Install
 
@@ -103,6 +95,9 @@ $env:ELECTRON_RUN_AS_NODE='1'
 & $env:DSH_NODE_EXECUTABLE tools\check.mjs          # host routes + render smoke test + i18n parity
 & $env:DSH_NODE_EXECUTABLE tools\check-archive.mjs  # archive changes reach the warm rebuild
 & $env:DSH_NODE_EXECUTABLE tools\check-append.mjs   # appended frames are parsed, torn tails ignored
+& $env:DSH_NODE_EXECUTABLE tools\check-host.mjs     # frozen layouts, fork boundaries and cache lifetime
+& $env:DSH_NODE_EXECUTABLE tools\check-frames.mjs   # bounded reads, multi-block frames and torn writes
+& $env:DSH_NODE_EXECUTABLE tools\check-client.mjs   # panel visibility and request lifecycle
 & $env:DSH_NODE_EXECUTABLE tools\timing.mjs         # boot / first build / warm rebuild
 & $env:DSH_NODE_EXECUTABLE tools\bench.mjs 2000     # scaling with 2000 synthetic logs
 ```
@@ -116,16 +111,19 @@ For a payload-level regression, snapshot the same input twice and diff it:
 & $env:DSH_NODE_EXECUTABLE tools\diff-payload.mjs before.json after.json
 ```
 
-`DSH_FORK_GRAPH_DEBUG=1` makes the Host print per-phase timings; `lib/assets/build-stats.json`
-always records the first build after a restart and the last ten builds (trigger + timings).
+`DSH_FORK_GRAPH_DEBUG=1` prints per-phase timings to the Host log. Each profile's cache directory
+contains `diagnostics/build-stats-<pid>.json` with the first and latest ten builds, and
+`diagnostics/lineage-<pid>.json` with the latest graph. The stats separate log reads, cache writes,
+layout work and memory retained by the event arrays. `DSH_FORK_GRAPH_DIAGNOSTICS_DIR` can redirect
+these files.
 
 ## Limitations
 
 - Lineage is derived from the session log layout (`$DSH_HOME/sessions/*/*/session*.jsonl.zstd`) and
   the archive set (`$DSH_HOME/storages/workspace.json`); a DSH release that changes either needs a
   follow-up.
-- A cold start (first install, or many changed logs) parses everything once — a few seconds in the
-  background, never on the boot path.
+- The first panel opening may take time on a large store with an empty cache. DSH startup serves
+  the cached summary when available.
 - Fork points and the `root` row are not clickable; they have no conversation of their own.
 - The lane palette is fixed so branches keep their colour across themes.
 

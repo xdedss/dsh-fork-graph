@@ -15,19 +15,15 @@
  * rejected from its first frame. Appends are parsed from the last consumed byte
  * instead of re-reading the whole file.
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { fileURLToPath } from 'node:url'
 import { logFrames } from './session-log.js'
 
-const HERE = dirname(fileURLToPath(import.meta.url))
 const HOME = process.env.DSH_HOME ?? join(homedir(), '.dsh')
 const SESSIONS = join(HOME, 'sessions')
-const ASSET = join(HERE, 'lib', 'assets', 'lineage.json')
 
 const ROUTE_REGISTRATION_MS = 250
 
@@ -52,9 +48,9 @@ const SUBAGENT_ORIGIN = 'subagent'
 // ---------------------------------------------------------------- identity
 
 /** Session ids the host archived, without the `session-` prefix. */
-function archivedIds() {
+async function archivedIds() {
   try {
-    const state = JSON.parse(readFileSync(join(HOME, 'storages', 'workspace.json'), 'utf8'))
+    const state = JSON.parse(await readFile(join(HOME, 'storages', 'workspace.json'), 'utf8'))
     const ids = state?.global?.archivedSessionIds
     return new Set(Array.isArray(ids) ? ids.map((id) => String(id).replace(/^session-/, '')) : [])
   } catch {
@@ -544,9 +540,11 @@ async function pruneCache(files, signal) {
 
 async function loadSessions(state, fresh) {
   const { memoryCache, dirtyFiles, signal } = state
-  const archived = archivedIds()
   const previous = state.fileList?.files
+  const archived = await archivedIds()
+  const scanStarted = performance.now()
   const { files, complete } = await sessionFiles(state, fresh)
+  const scanMs = performance.now() - scanStarted
   signal.throwIfAborted()
   if (complete) {
     const live = new Set(files)
@@ -559,11 +557,13 @@ async function loadSessions(state, fresh) {
   }
 
   const sessions = []
-  const stats = { warm: 0, cold: 0, parsed: 0, skipped: 0, appended: 0, cacheMs: 0 }
+  const stats = { warm: 0, cold: 0, parsed: 0, skipped: 0, appended: 0, scanMs, statMs: 0, cacheMs: 0, readMs: 0, cacheWriteMs: 0, cacheWrites: 0 }
   for (const file of files) {
     signal.throwIfAborted()
     const warm = memoryCache.get(file)
+    const statStarted = performance.now()
     const stamp = await safeStat(file)
+    stats.statMs += performance.now() - statStarted
     if (stamp === undefined) {
       if (!complete && warm !== undefined && !warm.rejected) sessions.push(warm)
       continue
@@ -584,6 +584,7 @@ async function loadSessions(state, fresh) {
       continue
     }
 
+    const readStarted = performance.now()
     let record
     try {
       record = await readSession(file, known, signal)
@@ -592,6 +593,8 @@ async function loadSessions(state, fresh) {
       if (!['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
       if (warm !== undefined && !warm.rejected) sessions.push(warm)
       continue
+    } finally {
+      stats.readMs += performance.now() - readStarted
     }
     signal.throwIfAborted()
     memoryCache.set(file, record)
@@ -605,11 +608,14 @@ async function loadSessions(state, fresh) {
   }
 
   if (dirtyFiles.size > 0 && Date.now() - state.lastCacheWrite > CACHE_WRITE_INTERVAL_MS) {
+    const started = performance.now()
+    const dirtyBefore = dirtyFiles.size
     await writeCache(state)
+    stats.cacheWriteMs = performance.now() - started
+    stats.cacheWrites = dirtyBefore - dirtyFiles.size
     state.lastCacheWrite = Date.now()
   }
   for (const session of sessions) session.archived = archived.has(session.archivedKey)
-  stats.cacheMs = Math.round(stats.cacheMs)
   return { sessions, stats }
 }
 
@@ -1007,24 +1013,59 @@ async function layOutVisible(members, prefixLength, signal) {
 
 // ---------------------------------------------------------------- payload
 
-/** One line per build when DSH_FORK_GRAPH_DEBUG=1, to see where the time goes. */
 const DEBUG = process.env.DSH_FORK_GRAPH_DEBUG === '1'
+const DIAGNOSTICS_DIR = process.env.DSH_FORK_GRAPH_DIAGNOSTICS_DIR ?? join(CACHE_DIR, 'diagnostics')
+const STATS_FILE = join(DIAGNOSTICS_DIR, `build-stats-${process.pid}.json`)
+const LINEAGE_FILE = join(DIAGNOSTICS_DIR, `lineage-${process.pid}.json`)
+const PREVIOUS_DIAGNOSTIC_RUNS = 4
 
-/**
- * Phase timings of the first build after a restart and of the latest one, so a
- * cold start can be measured without attaching to the host's stdout.
- */
-const STATS_FILE = join(HERE, 'lib', 'assets', 'build-stats.json')
-function recordStats(state, stats) {
+function retainedEventBytes(cache) {
+  const buffers = new Set()
+  for (const entry of cache.values()) {
+    for (const array of [entry.types, entry.times, entry.seqs, entry.fpLow, entry.fpHigh, entry.countBefore]) {
+      if (array !== undefined) buffers.add(array.buffer)
+    }
+  }
+  let bytes = 0
+  for (const buffer of buffers) bytes += buffer.byteLength
+  return bytes
+}
+
+async function pruneDiagnostics(signal) {
+  const previous = []
+  for (const name of await readdir(DIAGNOSTICS_DIR)) {
+    signal.throwIfAborted()
+    const match = /^build-stats-(\d+)\.json$/.exec(name)
+    if (match === null) continue
+    const pid = Number(match[1])
+    if (pid <= 0 || pid > 0x7fffffff || pid === process.pid) continue
+    try { process.kill(pid, 0); continue } catch (error) { if (error.code !== 'ESRCH') continue }
+    const path = join(DIAGNOSTICS_DIR, name)
+    const stamp = await safeStat(path)
+    if (stamp !== undefined) previous.push({ path, pid, time: stamp.mtimeMs })
+  }
+  previous.sort((a, b) => b.time - a.time)
+  for (const { path, pid } of previous.slice(PREVIOUS_DIAGNOSTIC_RUNS)) {
+    signal.throwIfAborted()
+    await unlink(join(DIAGNOSTICS_DIR, `lineage-${pid}.json`)).catch(() => {})
+    await unlink(path).catch(() => {})
+  }
+}
+
+async function recordDiagnostics(state, stats) {
+  const first = state.firstStats === undefined
   state.firstStats ??= stats
-  const { recentStats } = state
+  const { signal, recentStats } = state
   recentStats.unshift(stats)
   if (recentStats.length > 10) recentStats.length = 10
+  if (DEBUG) console.log('[dsh-fork-graph] build ' + Object.entries(stats).map(([key, value]) => key + '=' + value).join(' '))
   try {
-    mkdirSync(dirname(STATS_FILE), { recursive: true })
-    writeFileSync(STATS_FILE, JSON.stringify({ first: state.firstStats, last: stats, recent: recentStats }, null, 2))
+    await mkdir(DIAGNOSTICS_DIR, { recursive: true })
+    await writeAtomically(STATS_FILE, JSON.stringify({ first: state.firstStats, last: stats, recent: recentStats }, null, 2), signal)
+    await writeAtomically(LINEAGE_FILE, state.latest, signal)
+    if (first) await pruneDiagnostics(signal)
   } catch {
-    // diagnostics only
+    // The diagnostic files are independent from the graph routes.
   }
 }
 
@@ -1086,10 +1127,12 @@ async function build(state, fresh, trigger) {
 
   const laidOut = performance.now()
   const memory = process.memoryUsage()
+  const eventArrayBytes = retainedEventBytes(state.memoryCache)
   const stats = {
     at: new Date().toISOString(),
     trigger: trigger ?? 'unknown',
     host: HOST_TAG,
+    pid: process.pid,
     cache: basename(CACHE_DIR),
     sessions: sessions.length,
     families: families.length,
@@ -1100,7 +1143,12 @@ async function build(state, fresh, trigger) {
     parsed: load.parsed,
     appended: load.appended,
     skipped: load.skipped,
-    cacheMs: load.cacheMs,
+    scanMs: Math.round(load.scanMs),
+    statMs: Math.round(load.statMs),
+    readMs: Math.round(load.readMs),
+    cacheMs: Math.round(load.cacheMs),
+    cacheWriteMs: Math.round(load.cacheWriteMs),
+    cacheWrites: load.cacheWrites,
     loadMs: Math.round(loaded - started),
     lineageMs: Math.round(lineage - loaded),
     measureMs: Math.round(measured - lineage),
@@ -1109,18 +1157,21 @@ async function build(state, fresh, trigger) {
     totalMs: Math.round(laidOut - started),
     heapMB: Math.round(memory.heapUsed / 1048576),
     rssMB: Math.round(memory.rss / 1048576),
+    externalBytes: memory.external,
+    // Embedded runtimes can report zero even when typed arrays are allocated.
+    arrayBufferBytes: memory.arrayBuffers === 0 && eventArrayBytes > 0 ? null : memory.arrayBuffers,
+    cacheEntries: state.memoryCache.size,
+    eventArrayBytes,
   }
   state.signal.throwIfAborted()
-  recordStats(state, stats)
-  if (DEBUG) {
-    console.log('[dsh-fork-graph] build ' + Object.entries(stats).map(([key, value]) => key + '=' + value).join(' '))
-  }
-
   return {
-    generatedAt: Date.now(),
-    families: families.map((family) => ({ all: family.all, active: family.active })),
-    index,
-    ...(problems.length === 0 ? {} : { problems: problems.slice(0, 20) }),
+    stats,
+    payload: {
+      generatedAt: Date.now(),
+      families: families.map((family) => ({ all: family.all, active: family.active })),
+      index,
+      ...(problems.length === 0 ? {} : { problems: problems.slice(0, 20) }),
+    },
   }
 }
 
@@ -1142,26 +1193,22 @@ function requestBuild(state, fresh, trigger) {
   if (state.signal.aborted) return Promise.resolve('')
   if (state.building !== undefined) return state.building
   state.building = build(state, fresh === true, trigger)
-    .then(async (payload) => {
+    .then(async ({ payload, stats }) => {
       state.signal.throwIfAborted()
       state.latest = JSON.stringify(payload)
       const summary = JSON.stringify(graphSummary(payload))
-      if (summary !== state.summary) {
-        state.summary = summary
+      state.summary = summary
+      if (summary !== state.savedSummary) {
         try {
           await mkdir(CACHE_DIR, { recursive: true })
           await writeAtomically(SUMMARY_FILE, summary, state.signal)
+          state.savedSummary = summary
         } catch {
           // The title-bar summary can still be served from memory.
         }
       }
       state.signal.throwIfAborted()
-      try {
-        mkdirSync(dirname(ASSET), { recursive: true })
-        writeFileSync(ASSET, state.latest)
-      } catch {
-        // the on-disk copy is only a debugging aid
-      }
+      await recordDiagnostics(state, stats)
       return state.latest
     })
     .catch((error) => {
@@ -1188,7 +1235,9 @@ function mount(ctx) {
     if (state.summary === undefined) {
       try {
         const saved = await readFile(SUMMARY_FILE, { encoding: 'utf8', signal: state.signal })
-        state.summary ??= JSON.stringify(JSON.parse(saved))
+        state.signal.throwIfAborted()
+        state.savedSummary ??= JSON.stringify(JSON.parse(saved))
+        state.summary ??= state.savedSummary
       } catch {
         state.summary ??= '{}'
       }
@@ -1222,6 +1271,7 @@ function mount(ctx) {
   }
 
   return () => {
+    if (controller.signal.aborted) return
     controller.abort()
     state.memoryCache.clear()
     state.dirtyFiles.clear()

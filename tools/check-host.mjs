@@ -7,6 +7,8 @@ import { zstdCompressSync } from 'node:zlib'
 const home = mkdtempSync(join(process.cwd(), '.fork-graph-test-'))
 process.env.DSH_HOME = home
 process.env.DSH_FORK_GRAPH_CACHE = join(home, 'cache.json')
+const diagnostics = join(home, 'diagnostics')
+process.env.DSH_FORK_GRAPH_DIAGNOSTICS_DIR = diagnostics
 const base = 'session-base'
 const hidden = 'session-hidden'
 const leaf = 'session-leaf'
@@ -63,6 +65,13 @@ try {
   } else {
     assert.deepEqual(Object.keys(initial.index).sort(), [base, hidden, leaf, other].sort())
     assert.equal(initial.index[hidden].archived, true)
+    const readStats = () => JSON.parse(readFileSync(join(diagnostics, `build-stats-${process.pid}.json`), 'utf8')).last
+    const initialStats = readStats()
+    assert.equal(initialStats.pid, process.pid)
+    assert.equal(initialStats.cacheEntries, 5)
+    assert.ok(initialStats.eventArrayBytes > 0)
+    assert.ok(initialStats.arrayBufferBytes === null || initialStats.arrayBufferBytes >= initialStats.eventArrayBytes)
+    assert.deepEqual(stable(JSON.parse(readFileSync(join(diagnostics, `lineage-${process.pid}.json`), 'utf8'))), stable(initial))
     assert.deepEqual((await instance.request('lineage-summary'))[hidden], { archived: true, members: 3, activeMembers: 2 })
     const { all, active } = initial.families[initial.index[leaf].family]
     assert.ok(all.rows.some((row) => row.forkFrom?.sessionId === hidden && row.forkFrom.atSeq === 3))
@@ -97,11 +106,13 @@ try {
       Date.now = now
     }
     assert.equal(statSync(stableEntry).mtimeMs, stableStamp, 'flushing a changed log preserves unchanged cache files')
+    assert.equal(readStats().cacheWrites, 1)
     rmSync(removed)
     const afterRemoval = await instance.request('lineage-rebuild')
     assert.equal(afterRemoval.index[other], undefined)
     const entries = readdirSync(cacheDir).filter((name) => name.endsWith('.bin'))
     assert.equal(entries.length, 4)
+    assert.equal(readStats().cacheEntries, 4)
     assert.ok(entries.every((name) => !readFileSync(join(cacheDir, name)).subarray(0, 1024).includes(Buffer.from(other))))
 
     instance.dispose()
@@ -114,6 +125,9 @@ try {
     const rewritten = await instance.request('lineage-rebuild')
     assert.equal(totalOfLeaf(rewritten), 40, 'a larger replacement is not treated as an append')
     assert.notEqual(rewritten.index[leaf].family, rewritten.index[base].family)
+    const pending = instance.request('lineage-rebuild')
+    instance.dispose()
+    assert.deepEqual(await pending, {}, 'a disposed Host never publishes an in-flight build')
     console.log('HOST CHECK OK — layouts, fork boundaries, archive, append, replacement, removal and remount')
   }
 } finally {
