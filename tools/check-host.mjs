@@ -53,12 +53,17 @@ try {
   const moduleUrl = process.argv[2] === undefined ? new URL('../index.js', import.meta.url).href : pathToFileURL(process.argv[2]).href
   const host = await import(moduleUrl)
   instance = mount(host)
+  if (process.argv[3] !== '--snapshot') {
+    assert.deepEqual(await instance.request('lineage-summary'), {})
+    assert.deepEqual(readdirSync(home).sort(), ['sessions', 'storages'])
+  }
   const initial = await instance.request('lineage-rebuild')
   if (process.argv[3] === '--snapshot') {
     console.log(JSON.stringify(stable(initial)))
   } else {
     assert.deepEqual(Object.keys(initial.index).sort(), [base, hidden, leaf, other].sort())
     assert.equal(initial.index[hidden].archived, true)
+    assert.deepEqual((await instance.request('lineage-summary'))[hidden], { archived: true, members: 3, activeMembers: 2 })
     const { all, active } = initial.families[initial.index[leaf].family]
     assert.ok(all.rows.some((row) => row.forkFrom?.sessionId === hidden && row.forkFrom.atSeq === 3))
     assert.ok(active.rows.some((row) => row.forkFrom?.sessionId === base && row.forkFrom.atSeq === 1))
@@ -87,6 +92,7 @@ try {
 
     instance.dispose()
     instance = mount(host)
+    assert.equal((await instance.request('lineage-summary'))[other], undefined)
     assert.deepEqual(stable(await instance.request('lineage-rebuild')), stable(afterRemoval))
     console.log('HOST CHECK OK — both layouts, exact fork boundaries, archive, append, removal and remount')
   }

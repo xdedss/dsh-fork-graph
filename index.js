@@ -16,6 +16,7 @@
  * instead of re-reading the whole file.
  */
 import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -29,11 +30,10 @@ const SESSIONS = join(HOME, 'sessions')
 const ASSET = join(HERE, 'lib', 'assets', 'lineage.json')
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
-const FIRST_BUILD_DELAY_MS = 1200
-const REFRESH_MS = 30000
-const IDLE_REBUILD_WINDOW_MS = 5 * 60 * 1000
+const ROUTE_REGISTRATION_MS = 250
 
 const ROUTE = '/plugins/dsh-fork-graph/lineage.json'
+const ROUTE_SUMMARY = '/plugins/dsh-fork-graph/lineage-summary.json'
 const ROUTE_REBUILD = '/plugins/dsh-fork-graph/lineage-rebuild.json'
 
 /** Events that carry conversation content; everything else is bookkeeping. */
@@ -451,6 +451,7 @@ const CACHE_ROOT = process.env.DSH_FORK_GRAPH_CACHE
   ?? join(HOME, 'storages', 'fork-graph-cache-' + HOST_TAG + '.json')
 // the version is part of the directory name, so an upgrade never reuses stale entries
 const CACHE_DIR = CACHE_ROOT.replace(/\.json$/i, '') + '-v' + CACHE_VERSION + '.d'
+const SUMMARY_FILE = join(CACHE_DIR, 'summary.json')
 /** Rewriting the cache on every refresh would cost more than it saves. */
 const CACHE_WRITE_INTERVAL_MS = 5 * 60 * 1000
 
@@ -582,14 +583,7 @@ function pruneCache(files) {
   }
 }
 
-/** True when a previous run left a cache, i.e. the kickoff build is cheap. */
-function hasCache() {
-  try {
-    return readdirSync(CACHE_DIR).length > 0
-  } catch {
-    return false
-  }
-}
+
 // ---------------------------------------------------------------- loading
 
 
@@ -1206,6 +1200,17 @@ async function build(state, fresh, trigger) {
 
 // ---------------------------------------------------------------- serving
 
+function graphSummary({ index, families }) {
+  return Object.fromEntries(Object.entries(index).map(([id, entry]) => {
+    const { all, active } = families[entry.family]
+    return [id, { archived: entry.archived, members: all.members, activeMembers: active?.members ?? 0 }]
+  }))
+}
+
+const jsonResponse = (body) => new Response(body || '{}', {
+  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+})
+
 /** Rebuild once at a time; concurrent callers share the same promise. */
 function requestBuild(state, fresh, trigger) {
   if (state.signal.aborted) return Promise.resolve('')
@@ -1214,6 +1219,16 @@ function requestBuild(state, fresh, trigger) {
     .then((payload) => {
       state.signal.throwIfAborted()
       state.latest = JSON.stringify(payload)
+      const summary = JSON.stringify(graphSummary(payload))
+      if (summary !== state.summary) {
+        state.summary = summary
+        try {
+          mkdirSync(CACHE_DIR, { recursive: true })
+          writeFileSync(SUMMARY_FILE, summary)
+        } catch {
+          // The title-bar summary can still be served from memory.
+        }
+      }
       try {
         mkdirSync(dirname(ASSET), { recursive: true })
         writeFileSync(ASSET, state.latest)
@@ -1235,14 +1250,23 @@ function mount(ctx) {
   const state = { signal: controller.signal, memoryCache: new Map(), recentStats: [], latest: '', lastCacheWrite: 0 }
   const disposers = []
   let registered = false
-  let lastServed = 0
+  let registrationTimer
 
   const answer = async () => {
-    lastServed = Date.now()
     if (state.latest === '') await requestBuild(state, false, 'first-request')
-    return new Response(state.latest || '{}', {
-      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-    })
+    return jsonResponse(state.latest)
+  }
+
+  const answerSummary = async () => {
+    if (state.summary === undefined) {
+      try {
+        const saved = await readFile(SUMMARY_FILE, { encoding: 'utf8', signal: state.signal })
+        state.summary ??= JSON.stringify(JSON.parse(saved))
+      } catch {
+        state.summary ??= '{}'
+      }
+    }
+    return jsonResponse(state.summary)
   }
 
   /** Claim one exact route once the web carrier exists (it composes after plugins). */
@@ -1254,36 +1278,29 @@ function mount(ctx) {
     const webServer = ctx?.get?.('webServer')
     if (webServer === undefined || webServer === null || typeof webServer.register !== 'function') return
     registered = true
+    clearInterval(registrationTimer)
     claim(webServer, ROUTE, answer)
+    claim(webServer, ROUTE_SUMMARY, answerSummary)
     // an action or a freshly opened panel must see the current directory
     claim(webServer, ROUTE_REBUILD, async () => {
       await requestBuild(state, true, 'route')
-      return answer()
+      return jsonResponse(state.latest)
     })
   }
 
   ensureRoutes()
-  // The first build runs after the window is up: it parses every session log and
-  // must never sit on the boot path.
-  const kickoff = setTimeout(() => {
-    ensureRoutes()
-    // A cold build decodes the whole store (a minute on a large one). Never spend
-    // that behind the window at startup: the first request builds on demand.
-    if (hasCache()) void requestBuild(state, false, 'kickoff')
-  }, FIRST_BUILD_DELAY_MS)
-  const timer = setInterval(() => {
-    ensureRoutes()
-    // keep the snapshot warm only while something is actually reading it
-    if (Date.now() - lastServed < IDLE_REBUILD_WINDOW_MS) void requestBuild(state, false, 'timer')
-  }, REFRESH_MS)
+  if (!registered && typeof ctx?.get === 'function') {
+    registrationTimer = setInterval(ensureRoutes, ROUTE_REGISTRATION_MS)
+    registrationTimer.unref?.()
+  }
 
   return () => {
     controller.abort()
     state.memoryCache.clear()
     state.fileList = undefined
     state.latest = ''
-    clearTimeout(kickoff)
-    clearInterval(timer)
+    state.summary = undefined
+    clearInterval(registrationTimer)
     for (const dispose of disposers) {
       if (typeof dispose === 'function') dispose()
     }

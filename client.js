@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
     const laneColor = (lane) => PALETTE[lane % PALETTE.length]
 
     const ROUTE = '/plugins/dsh-fork-graph/lineage.json'
+    const ROUTE_SUMMARY = '/plugins/dsh-fork-graph/lineage-summary.json'
     const ROUTE_REBUILD = '/plugins/dsh-fork-graph/lineage-rebuild.json'
     const CACHE_MS = 15000
     const POLL_MS = CACHE_MS * 2
@@ -50,6 +51,8 @@ window.__ModuleLoader__.load({
         'trigger.aria': '会话分叉图：该会话所在的树共 {n} 个会话',
         'panel.label': '会话分叉图',
         'panel.summary': '{sessions} 个会话 · {lanes} 条轨道',
+        'panel.loading': '正在构建分叉图…',
+        'panel.unavailable': '暂无此会话的分叉数据',
         'panel.showArchived': '显示已归档',
         'panel.hideArchived': '隐藏已归档',
         'panel.locked': '含已归档',
@@ -76,6 +79,8 @@ window.__ModuleLoader__.load({
         'trigger.aria': 'Session fork graph: {n} conversations in this tree',
         'panel.label': 'Session fork graph',
         'panel.summary': '{sessions} sessions · {lanes} lanes',
+        'panel.loading': 'Building fork graph…',
+        'panel.unavailable': 'No fork data for this session',
         'panel.showArchived': 'Show archived',
         'panel.hideArchived': 'Hide archived',
         'panel.locked': 'Includes archived',
@@ -173,6 +178,14 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------- data
 
     const cache = { data: undefined, at: 0, pending: undefined }
+    let summaryRequest
+
+    function loadSummary() {
+      summaryRequest ??= fetch(ROUTE_SUMMARY, { credentials: 'same-origin' })
+        .then((response) => response.ok ? response.json() : {})
+        .finally(() => { summaryRequest = undefined })
+      return summaryRequest
+    }
 
     /** Load the published lineage; `rebuild` asks the Host to recompute first. */
     function loadLineage(rebuild) {
@@ -411,7 +424,7 @@ window.__ModuleLoader__.load({
       }
       const statusMap = hookOf(props, 'useSessionStatus')((state) => state)
 
-      const [data, setData] = useState(undefined)
+      const [data, setData] = useState(cache.data)
       const [failed, setFailed] = useState(false)
       const [showArchived, setShowArchived] = useState(false)
       const [openPanel, setOpenPanel] = useState(false)
@@ -423,6 +436,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       /** Row index under the pointer, so the highlight spans the rail too. */
       const [hovered, setHovered] = useState(undefined)
+      const [summary, setSummary] = useState(undefined)
 
       const rootRef = useRef(undefined)
       const triggerRef = useRef(undefined)
@@ -461,28 +475,29 @@ window.__ModuleLoader__.load({
       }, [applyData])
 
       useEffect(() => {
-        refresh(false)
-        const timer = setInterval(() => { refresh(false) }, POLL_MS)
-        return () => { clearInterval(timer) }
-      }, [refresh])
+        if (openPanel) return undefined
+        let active = true
+        loadSummary().then((next) => { if (active) setSummary(next) }, () => {})
+        return () => { active = false }
+      }, [openPanel, sessionId])
 
-      // opening always rebuilds, so a change made elsewhere is never stale
       useEffect(() => {
         if (!openPanel) return undefined
         refresh(true)
-        return undefined
+        const timer = setInterval(() => { refresh(true) }, POLL_MS)
+        return () => { clearInterval(timer) }
       }, [openPanel, refresh])
 
       // A conversation the payload does not know yet (a fresh fork, or the first
       // frame after a restart) would otherwise look like it has no tree.
       const askedFor = useRef(undefined)
       useEffect(() => {
-        if (data === undefined) return
+        if (!openPanel || data === undefined) return
         if (data.index?.[sessionId] !== undefined) return
         if (askedFor.current === sessionId) return
         askedFor.current = sessionId
         refreshAfterAction()
-      }, [data, sessionId, refreshAfterAction])
+      }, [data, openPanel, sessionId, refreshAfterAction])
 
       // an archived conversation starts with archived sessions visible
       useEffect(() => {
@@ -550,7 +565,7 @@ window.__ModuleLoader__.load({
       // reaches the client stores before it reaches the logs. Poll the stores
       // instead of subscribing: the graph only needs a coarse "something moved".
       useEffect(() => {
-        if (typeof readStores !== 'function') return undefined
+        if (!openPanel || typeof readStores !== 'function') return undefined
         let previous
         const read = () => {
           try {
@@ -570,7 +585,7 @@ window.__ModuleLoader__.load({
           refreshAfterAction()
         }, NATIVE_POLL_MS)
         return () => { clearInterval(timer) }
-      }, [readStores, refreshAfterAction])
+      }, [openPanel, readStores, refreshAfterAction])
 
       /** Run one session action, then redraw; a refused archive asks first. */
       const run = useCallback((sessionId_, work) => {
@@ -589,8 +604,41 @@ window.__ModuleLoader__.load({
           .finally(() => { setBusy(undefined) })
       }, [actions, refreshAfterAction])
 
-      // no tree for this conversation (or no data yet): no control
-      if (picked === undefined) return null
+      const hint = summary?.[sessionId]
+      const summaryCount = hint === undefined ? undefined
+        : (hint.archived || showArchived ? hint.members : hint.activeMembers)
+      const members = openPanel ? picked?.layout.members ?? summaryCount : summaryCount ?? picked?.layout.members
+      const shell = (panel) => h('div', { ref: rootRef, className: 'dfg' },
+        h('button', {
+          ref: triggerRef,
+          type: 'button',
+          className: 'dfg__trigger',
+          'aria-expanded': openPanel,
+          'aria-haspopup': 'dialog',
+          'aria-label': members === undefined ? t('trigger.title') : t('trigger.aria', { n: members }),
+          title: t('trigger.title'),
+          onClick: () => { setPosition(undefined); setOpenPanel((value) => !value) },
+        },
+        h('svg', { width: 13, height: 13, viewBox: '0 0 14 14', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': 'true' },
+          h('circle', { cx: 4, cy: 3, r: 1.6 }),
+          h('circle', { cx: 4, cy: 11, r: 1.6 }),
+          h('circle', { cx: 10.5, cy: 7, r: 1.6 }),
+          h('path', { d: 'M4 4.6v4.8' }),
+          h('path', { d: 'M4 7h3.2a1.8 1.8 0 0 0 1.8-1.8V8.6' })),
+        members === undefined ? null : h('span', null, t('trigger.sessions', { n: members }))),
+        openPanel ? panel : null)
+
+      if (picked === undefined) {
+        const message = failed ? 'error.load' : data === undefined ? 'panel.loading' : 'panel.unavailable'
+        const placeholder = !openPanel || position === undefined ? null : ReactDOM.createPortal(h('div', {
+          ref: panelRef,
+          className: 'dfg__panel',
+          role: 'dialog',
+          'aria-label': t('panel.label'),
+          style: position,
+        }, h('div', { className: 'dfg__note', role: 'status' }, t(message))), document.body)
+        return shell(placeholder)
+      }
 
       const { layout, locked } = picked
       const hasStatusHook = typeof props.useSessionStatus === 'function'
@@ -801,25 +849,7 @@ window.__ModuleLoader__.load({
 
       const panel = position === undefined ? null : ReactDOM.createPortal(panelNode, document.body)
 
-      return h('div', { ref: rootRef, className: 'dfg' },
-        h('button', {
-          ref: triggerRef,
-          type: 'button',
-          className: 'dfg__trigger',
-          'aria-expanded': openPanel,
-          'aria-haspopup': 'dialog',
-          'aria-label': t('trigger.aria', { n: layout.members }),
-          title: t('trigger.title'),
-          onClick: () => { setPosition(undefined); setOpenPanel((value) => !value) },
-        },
-        h('svg', { width: 13, height: 13, viewBox: '0 0 14 14', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': 'true' },
-          h('circle', { cx: 4, cy: 3, r: 1.6 }),
-          h('circle', { cx: 4, cy: 11, r: 1.6 }),
-          h('circle', { cx: 10.5, cy: 7, r: 1.6 }),
-          h('path', { d: 'M4 4.6v4.8' }),
-          h('path', { d: 'M4 7h3.2a1.8 1.8 0 0 0 1.8-1.8V8.6' })),
-        h('span', null, t('trigger.sessions', { n: layout.members }))),
-        openPanel ? panel : null)
+      return shell(panel)
     }
 
     // ---------------------------------------------------------------- plugin body
