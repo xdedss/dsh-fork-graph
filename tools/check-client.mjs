@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import { createClientHarness } from './client-harness.mjs'
 
-const client = createClientHarness()
+let archived = []
+const client = createClientHarness({ services: {
+  sessions: { list: { getSnapshot: () => ({ ids: ['root'], byId: { root: { title: 'Initial' } } }) } },
+  uiWorkspace: {
+    archiveSession: async (id) => { archived = [id] },
+    workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: archived }) } },
+  },
+} })
 const route = (request) => request.url.split('?')[0].split('/').at(-1)
 const requestsFor = (name) => client.requests.filter((request) => route(request) === name + '.json')
 const rebuilds = () => requestsFor('lineage-rebuild')
@@ -27,12 +34,42 @@ try {
 
   await client.advance(30_000)
   assert.equal(rebuilds().length, 2)
-  rebuilds()[1].resolve(graph)
   client.click('dfg__trigger')
   await client.advance(180_000)
+  assert.equal(rebuilds()[1].signal.aborted, true)
   assert.equal(rebuilds().length, 2)
   assert.equal(client.find(({ props }) => props.role === 'dialog'), undefined)
-  console.log('CLIENT CHECK OK — the full graph refreshes only with the panel open')
+
+  client.click('dfg__trigger')
+  await client.flush()
+  rebuilds().at(-1).resolve(graph)
+  await client.flush()
+  const archive = client.find(({ props }) => props['aria-label'] === 'Archive')
+  assert.ok(archive)
+  archive.props.onClick({ preventDefault() {}, stopPropagation() {} })
+  await client.flush()
+  assert.equal(rebuilds().length, 4)
+  await client.advance(1500)
+  assert.equal(rebuilds().length, 4, 'native and explicit operations share one request')
+  const unrelatedUpdate = { ...graph, families: [{ all: { ...layout, rows: [{ ...row, total: 2 }, layout.rows[1]] }, active: layout }] }
+  rebuilds().at(-1).resolve(unrelatedUpdate)
+  await client.advance(700)
+  assert.equal(rebuilds().length, 5, 'a change to conversation content does not satisfy archive')
+  const archivedGraph = { ...graph, index: { root: { family: 0, archived: true } } }
+  rebuilds().at(-1).resolve(archivedGraph)
+  await client.advance(1400)
+  assert.equal(rebuilds().length, 5)
+  assert.ok(client.find(({ props }) => props.className === 'dfg__locked'))
+
+  await client.advance(30_000)
+  const inFlight = rebuilds().at(-1)
+  const count = rebuilds().length
+  client.unmount()
+  assert.equal(inFlight.signal.aborted, true)
+  await client.advance(180_000)
+  assert.equal(rebuilds().length, count)
+  assert.equal(client.timers.size, 0)
+  console.log('CLIENT CHECK OK — on-demand graph, coalesced action retries and teardown')
 } finally {
   client.unmount()
 }

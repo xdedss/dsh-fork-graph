@@ -30,11 +30,9 @@ window.__ModuleLoader__.load({
     const PALETTE = ['#4d6bfe', '#e0724a', '#2fa27f', '#a969d9', '#d4a72c', '#3ba4c7', '#c7548c', '#7fa35c', '#a8874c', '#5a78c8']
     const laneColor = (lane) => PALETTE[lane % PALETTE.length]
 
-    const ROUTE = '/plugins/dsh-fork-graph/lineage.json'
     const ROUTE_SUMMARY = '/plugins/dsh-fork-graph/lineage-summary.json'
     const ROUTE_REBUILD = '/plugins/dsh-fork-graph/lineage-rebuild.json'
-    const CACHE_MS = 15000
-    const POLL_MS = CACHE_MS * 2
+    const POLL_MS = 30000
     /** How often an action retries the rebuild while the graph still looks unchanged. */
     const RETRY_MS = 700
     const RETRY_LIMIT = 8
@@ -177,34 +175,80 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- data
 
-    const cache = { data: undefined, at: 0, pending: undefined }
-    let summaryRequest
+    let latestGraph
+    let rebuilding
+    let retryTimer
+    const graphListeners = new Set()
+    const expectedChanges = new Map()
 
-    function loadSummary() {
-      summaryRequest ??= fetch(ROUTE_SUMMARY, { credentials: 'same-origin' })
-        .then((response) => response.ok ? response.json() : {})
-        .finally(() => { summaryRequest = undefined })
-      return summaryRequest
+    async function readJson(route, signal) {
+      const response = await fetch(route, { credentials: 'same-origin', signal })
+      if (!response.ok) throw new Error('HTTP ' + String(response.status))
+      return response.json()
     }
 
-    /** Load the published lineage; `rebuild` asks the Host to recompute first. */
-    function loadLineage(rebuild) {
-      const forced = rebuild === true
-      if (!forced && cache.data !== undefined && Date.now() - cache.at < CACHE_MS) return Promise.resolve(cache.data)
-      if (!forced && cache.pending !== undefined) return cache.pending
-      const pending = fetch((forced ? ROUTE_REBUILD : ROUTE) + '?t=' + String(Date.now()), { credentials: 'same-origin' })
-        .then((response) => {
-          if (!response.ok) throw new Error('HTTP ' + String(response.status))
-          return response.json()
-        })
+    function changeSeen(data, { id, kind, value }) {
+      const entry = data?.index[id]
+      if (kind === 'present') return (entry !== undefined) === value
+      if (kind === 'archive') return entry?.archived === value
+      const row = data?.families[entry?.family]?.all.rows.find((candidate) => candidate.sessionId === id)
+      return row?.title === value
+    }
+
+    function requestGraph(changes = []) {
+      if (graphListeners.size === 0) return
+      for (const change of changes) {
+        const key = change.kind + ':' + change.id
+        const existing = expectedChanges.get(key)
+        if (existing?.value !== change.value) expectedChanges.set(key, { ...change, attempts: 0 })
+      }
+      if (rebuilding !== undefined || retryTimer !== undefined) return
+      const controller = new AbortController()
+      rebuilding = controller
+      // Only charge an attempt to changes that existed when this request started.
+      for (const change of expectedChanges.values()) change.attempts += 1
+      readJson(ROUTE_REBUILD, controller.signal)
         .then((data) => {
-          cache.data = data
-          cache.at = Date.now()
-          return data
+          if (rebuilding !== controller) return
+          if (!Array.isArray(data?.families) || data.index === undefined) throw new Error('Missing lineage data')
+          latestGraph = data
+          for (const [key, change] of expectedChanges) {
+            if (changeSeen(data, change)) expectedChanges.delete(key)
+          }
+          for (const listener of graphListeners) listener(data)
         })
-        .finally(() => { if (cache.pending === pending) cache.pending = undefined })
-      cache.pending = pending
-      return pending
+        .catch(() => {
+          if (rebuilding !== controller) return
+          for (const listener of graphListeners) listener(undefined)
+        })
+        .finally(() => {
+          if (rebuilding !== controller) return
+          rebuilding = undefined
+          for (const [key, change] of expectedChanges) {
+            if (change.attempts >= RETRY_LIMIT) expectedChanges.delete(key)
+          }
+          if (expectedChanges.size === 0) return
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined
+            requestGraph()
+          }, RETRY_MS)
+        })
+    }
+
+    function subscribeGraph(listener, sessionId) {
+      graphListeners.add(listener)
+      if (latestGraph !== undefined) listener(latestGraph)
+      requestGraph([{ id: sessionId, kind: 'present', value: true }])
+      return () => {
+        graphListeners.delete(listener)
+        if (graphListeners.size > 0) return
+        expectedChanges.clear()
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+        const request = rebuilding
+        rebuilding = undefined
+        request?.abort()
+      }
     }
 
     function age(t, ms) {
@@ -223,20 +267,32 @@ window.__ModuleLoader__.load({
       return width
     }
 
-    /**
-     * A cheap fingerprint of everything the graph is derived from that the client
-     * can see: the session list (ids, titles) and the archived set. Any change —
-     * made from this panel or from DSH's own entry points — changes it.
-     */
-    function listSignature(sessions, archived) {
-      if (sessions === undefined || sessions === null) return undefined
-      const ids = Array.isArray(sessions.ids) ? sessions.ids : []
-      const parts = ids.map((id) => {
+    function sessionMetadata(sessions, archived) {
+      if (!Array.isArray(sessions?.ids)) return undefined
+      const archivedIds = new Set(Array.from(archived ?? [], (id) => String(id).replace(/^session-/, '')))
+      return new Map(sessions.ids.map((id) => {
         const row = sessions.byId?.[id]
-        return id + '\u0000' + String(row?.displayTitle ?? row?.title ?? '') + (row?.blank === true ? '\u0001b' : '')
-      })
-      parts.push('\u0002' + (Array.isArray(archived) ? archived.join(',') : String(archived ?? '')))
-      return parts.join('\u0003')
+        return [id, {
+          title: row?.title ?? row?.displayTitle,
+          blank: row?.blank === true,
+          archived: archivedIds.has(String(id).replace(/^session-/, '')),
+        }]
+      }))
+    }
+
+    function metadataChanges(previous, next) {
+      const changes = []
+      for (const [id, after] of next) {
+        const before = previous.get(id)
+        if (after.blank) continue
+        if (before === undefined || before.blank) changes.push({ id, kind: 'present', value: true })
+        else if (after.title !== undefined && before.title !== after.title) changes.push({ id, kind: 'rename', value: after.title })
+        if (before !== undefined && before.archived !== after.archived) changes.push({ id, kind: 'archive', value: after.archived })
+      }
+      for (const [id, before] of previous) {
+        if (!before.blank && !next.has(id)) changes.push({ id, kind: 'present', value: false })
+      }
+      return changes
     }
 
     /**
@@ -424,7 +480,7 @@ window.__ModuleLoader__.load({
       }
       const statusMap = hookOf(props, 'useSessionStatus')((state) => state)
 
-      const [data, setData] = useState(cache.data)
+      const [data, setData] = useState(latestGraph)
       const [failed, setFailed] = useState(false)
       const [showArchived, setShowArchived] = useState(false)
       const [openPanel, setOpenPanel] = useState(false)
@@ -443,61 +499,27 @@ window.__ModuleLoader__.load({
       const panelRef = useRef(undefined)
       const renameGuard = useRef(undefined)
 
-      const applyData = useCallback((next) => {
-        setData(next)
-        setFailed(false)
-      }, [])
-
-      const refresh = useCallback((rebuild) => {
-        loadLineage(rebuild).then(applyData, () => { setFailed(true) })
-      }, [applyData])
-
-      /**
-       * Redraw right after an action. The mutation reaches the logs a moment
-       * after the RPC resolves, so an immediate rebuild can still describe the
-       * old state; retry until the payload actually changes.
-       */
-      const refreshAfterAction = useCallback(() => {
-        const before = cache.data === undefined ? '' : JSON.stringify(cache.data.families)
-        let attempt = 0
-        let timer
-        const tick = () => {
-          attempt += 1
-          loadLineage(true).then((next) => {
-            applyData(next)
-            if (JSON.stringify(next.families) === before && attempt < RETRY_LIMIT) timer = setTimeout(tick, RETRY_MS)
-          }, () => {
-            if (attempt < RETRY_LIMIT) timer = setTimeout(tick, RETRY_MS)
-          })
-        }
-        tick()
-        return () => { clearTimeout(timer) }
-      }, [applyData])
-
       useEffect(() => {
         if (openPanel) return undefined
-        let active = true
-        loadSummary().then((next) => { if (active) setSummary(next) }, () => {})
-        return () => { active = false }
+        const controller = new AbortController()
+        readJson(ROUTE_SUMMARY, controller.signal).then((next) => {
+          if (!controller.signal.aborted) setSummary(next)
+        }, () => {})
+        return () => controller.abort()
       }, [openPanel, sessionId])
 
       useEffect(() => {
         if (!openPanel) return undefined
-        refresh(true)
-        const timer = setInterval(() => { refresh(true) }, POLL_MS)
-        return () => { clearInterval(timer) }
-      }, [openPanel, refresh])
-
-      // A conversation the payload does not know yet (a fresh fork, or the first
-      // frame after a restart) would otherwise look like it has no tree.
-      const askedFor = useRef(undefined)
-      useEffect(() => {
-        if (!openPanel || data === undefined) return
-        if (data.index?.[sessionId] !== undefined) return
-        if (askedFor.current === sessionId) return
-        askedFor.current = sessionId
-        refreshAfterAction()
-      }, [data, openPanel, sessionId, refreshAfterAction])
+        const unsubscribe = subscribeGraph((next) => {
+          if (next !== undefined) setData(next)
+          setFailed(next === undefined)
+        }, sessionId)
+        const timer = setInterval(() => requestGraph(), POLL_MS)
+        return () => {
+          clearInterval(timer)
+          unsubscribe()
+        }
+      }, [openPanel, sessionId])
 
       // an archived conversation starts with archived sessions visible
       useEffect(() => {
@@ -572,7 +594,7 @@ window.__ModuleLoader__.load({
             const stores = readStores()
             const sessions = stores?.sessions?.list?.getSnapshot?.()
             const workspaces = stores?.workspaces?.workspaces?.list?.getSnapshot?.()
-            return listSignature(sessions, workspaces?.archivedSessionIds)
+            return sessionMetadata(sessions, workspaces?.archivedSessionIds)
           } catch {
             return undefined
           }
@@ -580,21 +602,25 @@ window.__ModuleLoader__.load({
         previous = read()
         const timer = setInterval(() => {
           const next = read()
-          if (next === undefined || next === previous) return
+          if (next === undefined) return
+          const changes = previous === undefined ? [] : metadataChanges(previous, next)
           previous = next
-          refreshAfterAction()
+          if (changes.length > 0) requestGraph(changes)
         }, NATIVE_POLL_MS)
         return () => { clearInterval(timer) }
-      }, [openPanel, readStores, refreshAfterAction])
+      }, [openPanel, readStores])
 
       /** Run one session action, then redraw; a refused archive asks first. */
-      const run = useCallback((sessionId_, work) => {
+      const run = useCallback((sessionId_, work, change) => {
         if (actions === undefined) return
         setBusy(sessionId_)
         setError(undefined)
         Promise.resolve()
           .then(work)
-          .then(() => { refreshAfterAction() }, (reason) => {
+          .then((result) => {
+            const expected = typeof change === 'function' ? change(result) : change
+            requestGraph(expected === undefined ? [] : [expected])
+          }, (reason) => {
             if (reason !== null && typeof reason === 'object' && reason.code === 'workspace/session-active') {
               setStopRequest({ sessionId: sessionId_ })
               return
@@ -602,7 +628,7 @@ window.__ModuleLoader__.load({
             setError(String(reason?.message ?? reason))
           })
           .finally(() => { setBusy(undefined) })
-      }, [actions, refreshAfterAction])
+      }, [actions])
 
       const hint = summary?.[sessionId]
       const summaryCount = hint === undefined ? undefined
@@ -653,7 +679,7 @@ window.__ModuleLoader__.load({
         const title = draft.trim()
         setEditing(undefined)
         if (title === '') return
-        run(target, () => actions.rename(target, title))
+        run(target, () => actions.rename(target, title), { id: target, kind: 'rename', value: title })
       }
 
       /** One row: status marker, title (or rename input), counters, then actions. */
@@ -696,13 +722,15 @@ window.__ModuleLoader__.load({
           slot('fork', row.kind !== 'root' && forkFrom !== undefined
             ? iconButton('fork', t('action.fork'), GLYPHS.fork, () => {
               setOpenPanel(false)
-              run(forkFrom.sessionId, () => actions.fork(forkFrom.sessionId, forkFrom.atSeq))
+              run(forkFrom.sessionId, () => actions.fork(forkFrom.sessionId, forkFrom.atSeq),
+                (id) => typeof id === 'string' ? { id, kind: 'present', value: true } : undefined)
             })
             : null),
           slot('archive', row.sessionId !== undefined
             ? iconButton('archive', archived ? t('action.unarchive') : t('action.archive'), archived ? GLYPHS.unarchive : GLYPHS.archive, () => {
-              if (archived) run(row.sessionId, () => actions.unarchive(row.sessionId))
-              else run(row.sessionId, () => actions.archive(row.sessionId, false))
+              const id = row.sessionId
+              run(id, () => archived ? actions.unarchive(id) : actions.archive(id, false),
+                { id, kind: 'archive', value: !archived })
             })
             : null),
         ]
@@ -823,7 +851,7 @@ window.__ModuleLoader__.load({
           onClick: () => {
             const target = stopRequest.sessionId
             setStopRequest(undefined)
-            run(target, () => actions.archive(target, true))
+            run(target, () => actions.archive(target, true), { id: target, kind: 'archive', value: true })
           },
         }, t('archive.stop')),
         h('button', {
@@ -879,7 +907,8 @@ window.__ModuleLoader__.load({
       const sessions = () => ctx.get('sessions')
       return {
         async fork(sessionId, atSeq) {
-          const onCreated = (childId) => { open(childId) }
+          let created
+          const onCreated = (childId) => { created = childId; open(childId) }
           const store = sessions()
           if (store !== undefined && store !== null && typeof store.fork === 'function') {
             await store.fork({
@@ -888,10 +917,11 @@ window.__ModuleLoader__.load({
               ...(atSeq === undefined ? {} : { atSeq }),
               onCreated,
             })
-            return
+            return created
           }
           const ui = workspace()
-          if (ui !== undefined && ui !== null && typeof ui.forkSession === 'function') ui.forkSession(sessionId, onCreated)
+          if (ui !== undefined && ui !== null && typeof ui.forkSession === 'function') await ui.forkSession(sessionId, onCreated)
+          return created
         },
         async rename(sessionId, title) {
           const store = sessions()
