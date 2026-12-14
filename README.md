@@ -67,7 +67,8 @@ a successful directory scan, and only changed graph cache entries are written.
 
 ## Install
 
-Requires DeepSeek Harness 0.2.x with the desktop or web client.
+Tested with DeepSeek Harness `0.2.2-rc.5` and `0.3.0-rc.1`. The plugin runs in the desktop
+and web clients and reads the default Zstandard-compressed JSONL session logs.
 
 1. Install the directory as a bundle — **Plugins → Add plugin → local directory**, or
    `plugin_manager install_bundle` with the absolute path of this repository.

@@ -46,7 +46,7 @@ Host 按 **64 KiB 分块**读取日志，逐个解码完整的 zstd 帧。读到
 
 ## 安装
 
-需要 DeepSeek Harness 0.2.x（桌面端或 Web 端）。
+已在 DeepSeek Harness `0.2.2-rc.5` 和 `0.3.0-rc.1` 上验证。插件适用于桌面端和 Web 端，读取默认的 Zstandard 压缩 JSONL 会话日志。
 
 1. 把本目录作为 bundle 安装：**插件 → 添加插件 → 本地目录**，或用 `plugin_manager install_bundle`
    指定本仓库的绝对路径。
