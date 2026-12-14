@@ -276,10 +276,12 @@ window.__ModuleLoader__.load({
       return width
     }
 
+    const excludedOrigin = (origin) => origin === 'subagent' || origin === 'side'
+
     function sessionMetadata(sessions, archived) {
       if (!Array.isArray(sessions?.ids)) return undefined
       const archivedIds = new Set(Array.from(archived ?? [], (id) => String(id).replace(/^session-/, '')))
-      return new Map(sessions.ids.filter((id) => sessions.byId?.[id]?.origin !== 'subagent').map((id) => {
+      return new Map(sessions.ids.filter((id) => !excludedOrigin(sessions.byId?.[id]?.origin)).map((id) => {
         const row = sessions.byId?.[id]
         return [id, {
           title: row?.title ?? row?.displayTitle,
@@ -308,7 +310,7 @@ window.__ModuleLoader__.load({
     const indexedSessions = (state) => Array.isArray(state?.ids)
       ? state.ids.filter((id) => {
         const session = state.byId?.[id]
-        return session?.blank !== true && session?.origin !== 'subagent'
+        return session?.blank !== true && !excludedOrigin(session?.origin)
       }).sort().join('\0') : undefined
     const archivedSessions = (state) => Array.isArray(state?.archivedSessionIds)
       ? state.archivedSessionIds.map((id) => String(id).replace(/^session-/, '')).sort().join('\0') : undefined

@@ -35,7 +35,7 @@ DeepSeek Harness 会话的 git 风格分叉图，内联在会话标题栏。
 | Host | `index.js` | 读取会话日志，发布标题栏摘要和图布局 |
 | Client | `client.js` | 绘制当前家族，处理会话跳转和动作 |
 
-Host 按 **64 KiB 分块**读取日志，逐个解码完整的 zstd 帧。读到 subagent 的会话头后就停止。每条事件只保留类型、时间、序号和指纹等布局所需信息。追加前会检查文件标识和已读取前缀两端的字节，匹配时从最后一个完整帧续读。
+Host 按 **64 KiB 分块**读取日志，逐个解码完整的 zstd 帧。子智能体和侧边对话会在读取会话头时排除。每条事件只保留类型、时间、序号和指纹等布局所需信息。追加前会检查文件标识和已读取前缀两端的字节，匹配时从最后一个完整帧续读。
 
 解析结果按会话缓存为 `$DSH_HOME/storages/fork-graph-cache-<host>-v2.d/` 下的小二进制文件（每个日志一个，读取时零拷贝）。`<host>` 在有 `DSH_PROFILE` 时就是 profile 名，否则是宿主类型（Electron 桌面应用为 `desktop`，纯 Node 进程为 `cli`）——这样 `desktop` 与 `dsh web` 同时运行也不会互相改写同一个文件。刷新时机与一次构建的完整步骤见 [docs/lifecycle.md](docs/lifecycle.md)。
 

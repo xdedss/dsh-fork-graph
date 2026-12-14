@@ -11,8 +11,8 @@
  *
  * Memory shape: a log is decoded **one zstd frame at a time** and reduced to
  * fixed-width arrays — event type id, time, seq and a 64-bit fingerprint — so
- * neither the payloads nor the decoded text are ever retained. A subagent log is
- * rejected from its first frame. Appends are parsed from the last consumed byte
+ * neither the payloads nor the decoded text are ever retained. Subagent and
+ * Side Chat logs are rejected from their headers. Appends are parsed from the last consumed byte
  * instead of re-reading the whole file.
  */
 import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -43,7 +43,7 @@ const COUNTED_EVENTS = new Set([
 ])
 const SEED_EVENT = 'session/end-seed'
 const HEADER_EVENT = 'session'
-const SUBAGENT_ORIGIN = 'subagent'
+const excludedOrigin = (origin) => origin === 'subagent' || origin === 'side'
 
 // ---------------------------------------------------------------- identity
 
@@ -343,8 +343,8 @@ async function readSession(file, known, signal) {
       record.id = String(parsed.id ?? '')
       record.cwd = parsed.cwd ?? ''
       record.createdAt = typeof parsed.createdAt === 'number' ? parsed.createdAt : undefined
-      record.origin = parsed.origin
-      if (parsed.origin === SUBAGENT_ORIGIN) return 'stop'
+      record.origin = parsed.origin ?? null
+      if (excludedOrigin(record.origin)) return 'stop'
     }
 
     const append = (event, line) => {
@@ -355,7 +355,7 @@ async function readSession(file, known, signal) {
     }
     const { consumed, resumable } = await ingest(handle, resumed ? known.bytesConsumed : 0, stamp.size, header, append, signal)
     const metadata = { mtimeMs: stamp.mtimeMs, size: stamp.size, identity }
-    if (record.origin === SUBAGENT_ORIGIN || record.id === undefined || record.count === 0) return { ...metadata, rejected: true }
+    if (excludedOrigin(record.origin) || record.id === undefined || record.count === 0) return { ...metadata, rejected: true }
     const archivedKey = record.id.replace(/^session-/, '')
     return Object.assign(record, metadata, {
       archivedKey,
@@ -409,6 +409,7 @@ function encodeCache(entry) {
     identity: entry.identity,
     checkpoint: entry.checkpoint,
     id: entry.id,
+    origin: entry.origin,
     short: entry.short,
     cwd: entry.cwd,
     createdAt: entry.createdAt,
@@ -463,6 +464,7 @@ function decodeCache(buffer, file, stamp) {
   record.identity = header.identity
   record.checkpoint = header.checkpoint
   record.id = header.id
+  record.origin = header.origin
   record.archivedKey = String(header.id ?? '').replace(/^session-/, '')
   record.short = header.short ?? record.archivedKey.slice(0, 8)
   record.cwd = header.cwd
@@ -488,7 +490,29 @@ function decodeCache(buffer, file, stamp) {
 
 async function readCache(file, stamp, signal) {
   try {
-    return decodeCache(await readFile(cachePathFor(file), { signal }), file, stamp)
+    const record = decodeCache(await readFile(cachePathFor(file), { signal }), file, stamp)
+    if (record === undefined || record.rejected) return record
+
+    // Older entries omitted origin. Validate their headers before reusing event arrays.
+    if (record.origin === undefined) {
+      const handle = await open(file, 'r')
+      try {
+        const current = await handle.stat()
+        if (identityOf(current) !== identityOf(stamp) || current.size !== stamp.size || current.mtimeMs !== stamp.mtimeMs) return undefined
+        let header
+        await ingest(handle, 0, current.size, (parsed) => { header = parsed; return 'stop' }, () => 'stop', signal)
+        if (header === undefined || String(header.id ?? '') !== record.id) return undefined
+        record.origin = header.origin ?? null
+        record.cacheMigrated = true
+      } finally {
+        await handle.close()
+      }
+    }
+
+    if (excludedOrigin(record.origin)) {
+      return { size: stamp.size, mtimeMs: stamp.mtimeMs, identity: identityOf(stamp), rejected: true, cacheMigrated: true }
+    }
+    return record
   } catch {
     return undefined
   }
@@ -576,7 +600,10 @@ async function loadSessions(state, fresh) {
     }
     signal.throwIfAborted()
     if (known !== undefined && matchesStamp(known, stamp)) {
-      if (warm === undefined) memoryCache.set(file, known)
+      if (warm === undefined) {
+        memoryCache.set(file, known)
+        if (known.cacheMigrated) dirtyFiles.add(file)
+      }
       if (!known.rejected) {
         stats[warm === undefined ? 'cold' : 'warm'] += 1
         sessions.push(known)
@@ -1183,17 +1210,17 @@ async function readSummarySession(file, signal) {
   try {
     const stamp = await handle.stat()
     const record = { size: stamp.size, mtimeMs: stamp.mtimeMs, identity: identityOf(stamp), count: 0, fpLow: [], fpHigh: [] }
-    let subagent = false
+    let excluded = false
     await ingest(handle, 0, stamp.size, (header) => {
       if (record.id !== undefined) return
       record.id = String(header.id ?? '')
-      subagent = header.origin === SUBAGENT_ORIGIN
-      if (subagent || record.count > 0) return 'stop'
+      excluded = excludedOrigin(header.origin)
+      if (excluded || record.count > 0) return 'stop'
     }, (_event, line) => {
       if (record.count === 0) fingerprintInto(line, record, record.count++)
       if (record.id !== undefined) return 'stop'
     }, signal)
-    record.rejected = subagent || record.id === undefined || record.count === 0
+    record.rejected = excluded || record.id === undefined || record.count === 0
     return record
   } finally {
     await handle.close()

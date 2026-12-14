@@ -42,10 +42,10 @@ exact prefix of its source log. So the plugin has two halves:
 | Host | `index.js` | reads session logs and publishes title-bar summaries and graph layouts |
 | Client | `client.js` | draws the current family and handles navigation and session actions |
 
-The Host reads logs in 64 KiB chunks and decodes complete zstd frames. It stops reading a subagent
-log as soon as it sees the header. Each retained event occupies fixed-width arrays for its type,
-time, sequence number and fingerprint. An append can resume at the last complete frame when the
-file identity and saved prefix samples match.
+The Host reads logs in 64 KiB chunks and decodes complete zstd frames. It uses the session header
+to exclude subagents and Side Chats from the graph and counts. Each retained event occupies
+fixed-width arrays for its type, time, sequence number and fingerprint. An append can resume at
+the last complete frame when the file identity and saved prefix samples match.
 
 Parses are cached per session as small binary files under
 `$DSH_HOME/storages/fork-graph-cache-<host>-v2.d/` (one file per log, read with zero-copy views). The

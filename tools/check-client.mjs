@@ -100,7 +100,11 @@ try {
   assert.equal(currentRow(), current, 'hover reuses the existing session rows')
   assert.ok(client.find(({ props }) => props.className === 'dfg__hover'))
 
-  await client.advance(30_000)
+  sessions = { ids: [...sessions.ids, 'side-chat'], byId: { ...sessions.byId, 'side-chat': { origin: 'side' } } }
+  await client.advance(1500)
+  assert.equal(rebuilds().length, 1, 'the open graph ignores new Side Chats in the native list')
+
+  await client.advance(28_500)
   assert.equal(rebuilds().length, 2)
   client.click('dfg__trigger')
   await client.advance(180_000)
@@ -172,7 +176,7 @@ try {
 let visibleIds = ['root', 'other']
 let archivedIds = []
 const switching = createClientHarness({ props: {
-  useSessions: (select) => select({ ids: visibleIds, byId: { 'child-agent': { origin: 'subagent' } } }),
+  useSessions: (select) => select({ ids: visibleIds, byId: { 'child-agent': { origin: 'subagent' }, 'side-chat': { origin: 'side' } } }),
   useWorkspaces: (select) => select({ archivedSessionIds: archivedIds }),
 } })
 const countLabel = () => switching.find(({ props }) => props.className === 'dfg__trigger').props['aria-label']
@@ -193,10 +197,10 @@ try {
   await switching.flush()
   assert.match(countLabel(), /2 conversations/)
   assert.equal(switching.requests.length, 1, 'ordinary navigation issues no request')
-  visibleIds = [...visibleIds, 'child-agent']
+  visibleIds = [...visibleIds, 'child-agent', 'side-chat']
   switching.update({})
   await switching.flush()
-  assert.equal(switching.requests.length, 1, 'a subagent cannot change the graph count')
+  assert.equal(switching.requests.length, 1, 'subagents and Side Chats cannot change the graph count')
 
   await switching.advance(29_999)
   assert.equal(switching.requests.length, 1)
