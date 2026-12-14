@@ -807,7 +807,8 @@ window.__ModuleLoader__.load({
             const expected = typeof change === 'function' ? change(result) : change
             requestGraph(expected === undefined ? [] : [expected])
           }, (reason) => {
-            if (reason !== null && typeof reason === 'object' && reason.code === 'workspace/session-active') {
+            const code = reason?.rpcError?.code ?? reason?.code
+            if (code === 'workspace/session-active') {
               setStopRequest({ sessionId: sessionId_ })
               return
             }

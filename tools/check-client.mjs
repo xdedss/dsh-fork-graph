@@ -4,6 +4,7 @@ import { createClientHarness } from './client-harness.mjs'
 let archived = []
 let sessions = { ids: ['root'], byId: { root: { title: 'Initial' } } }
 const workspace = () => ({ archivedSessionIds: archived })
+const archiveCalls = []
 let selectStatus
 const statuses = new Map([['root', { running: true }]])
 const client = createClientHarness({ props: {
@@ -13,7 +14,16 @@ const client = createClientHarness({ props: {
 }, services: {
   sessions: { list: { getSnapshot: () => sessions } },
   uiWorkspace: {
-    archiveSession: async (id) => { archived = [...archived, id] },
+    archiveSession: async (id, options) => {
+      archiveCalls.push([id, options?.stopActivity])
+      if (statuses.get(id)?.running && options?.stopActivity !== true) {
+        throw Object.assign(new Error('workspace session archive failed: workspace/session-active: running work'), {
+          name: 'WorkspaceArchiveError',
+          rpcError: { code: 'workspace/session-active', message: 'running work' },
+        })
+      }
+      archived = [...archived, id]
+    },
     workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: archived }) } },
   },
 } })
@@ -104,10 +114,29 @@ try {
   await client.flush()
   rebuilds().at(-1).resolve(graph)
   await client.flush()
-  const archive = client.find(({ props }) => props['aria-label'] === 'Archive')
-  assert.ok(archive)
-  archive.props.onClick({ preventDefault() {}, stopPropagation() {} })
+  const clickArchive = () => {
+    const archive = client.find(({ props }) => props['aria-label'] === 'Archive')
+    assert.ok(archive)
+    archive.props.onClick({ preventDefault() {}, stopPropagation() {} })
+  }
+  const archiveButton = (label) => client.find(({ type, props }) => type === 'button' && props.children === label)
+  clickArchive()
   await client.flush()
+  assert.ok(archiveButton('Stop and archive'), 'the DSH archive refusal opens the confirmation')
+  assert.equal(client.find(({ props }) => props.className === 'dfg__error'), undefined)
+  assert.deepEqual(archiveCalls, [['root', undefined]])
+  archiveButton('Cancel').props.onClick()
+  await client.flush()
+  assert.equal(archiveButton('Stop and archive'), undefined)
+  assert.deepEqual(archiveCalls, [['root', undefined]], 'cancelling leaves the running session alone')
+  assert.equal(rebuilds().length, 3)
+
+  clickArchive()
+  await client.flush()
+  archiveButton('Stop and archive').props.onClick()
+  await client.flush()
+  assert.deepEqual(archiveCalls, [['root', undefined], ['root', undefined], ['root', true]])
+  assert.equal(archiveButton('Stop and archive'), undefined)
   assert.equal(rebuilds().length, 4)
   await client.advance(1500)
   assert.equal(rebuilds().length, 4, 'native and explicit operations share one request')
